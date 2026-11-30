@@ -6,6 +6,62 @@ development versions.
 
 ## Unreleased
 
+- Improve Python typing and runtime robustness: add `TYPE_CHECKING` imports and
+  `__dir__` to `phasesmith.single_crystal`, type `phasesmith.io.hdf5` and
+  `phasesmith.io.numeric_archive`, stream SHA-256 hashing with explicit UTF-8
+  metadata I/O in `ReductionCache`, and propagate `OperationCancelled` /
+  `MemoryError` directly through `phasesmith.automation`.
+- Polish Rust core and single-crystal rough edges: clamp `ShapeEstimate.box_size`
+  to `5..=101` (matching `MeasureOptions::check`), validate `Options` before
+  sample counts in `grains::find`, symmetrize `grains::misorientation` and
+  `Candidate::better_than` cell-tie tolerance, re-export
+  `accumulate_cw_contributions_with_accuracy` at the `phasesmith-core` root,
+  skip scratch allocation in `smooth_bruckner` for zero-iteration/no-op calls,
+  implement `Debug` on `ExecutionContext`, and deduplicate blocked-normal tests.
+- Mark `PowderSticks.two_theta_deg` and `PowderSticks.integrated_intensity`
+  arrays returned by `calculate_powder_sticks_batch` as read-only
+  (`writeable = False`), matching other immutable PhaseSmith result arrays.
+- Optimize hot numerical and Python batch paths while preserving exact bitwise
+  determinism: avoid eager key/table cloning in `StructuralPreparationCache` /
+  `PreparedNumerics`, flip parallel CW/TOF and dense structural-TOF Jacobian
+  reduction loops to unit-stride row order, iterate unique point-group rotations
+  in `SpaceGroup::reflection_orbit`, filter systematic absences and angular
+  ranges before reflection-family allocation in `PreparedReflectionGenerator`,
+  detach the GIL during `NativePreparedReflectionGenerator::new`, and cache
+  generators per space group / strip unused metadata with chunked workers in
+  `calculate_powder_sticks_batch`.
+- Update `THIRD_PARTY_NOTICES.md` and `THIRD_PARTY.md` to match locked crate
+  versions (`zip 9.5.1`, `flate2 1.1.9`) and current module paths, refresh 0.9
+  documentation and `mkdocs.yml` navigation, bump `pyproject.toml` development
+  status to `4 - Beta`, archive `IMPLEMENTATION_PLAN.md`, remove two committed
+  crash tracebacks, and replace hardcoded developer home paths in benchmark
+  scripts and active docs with portable env-var/CLI inputs.
+- Centralize Rust workspace dependencies in `[workspace.dependencies]`, enable
+  Cargo's MSRV-aware `resolver = "3"`, relax exact `=` pins on non-provenance
+  external crates (`sha2`, `zip`, `rustfft`, `ndarray`, `hdf5-*`) while keeping
+  `moyo = "=0.15.0"` pinned to `SPACE_GROUP_DATABASE_PROVENANCE`, re-export
+  `lattice_symmetry` and `measurement` on the `phasesmith` facade, quiet library
+  stdout/stderr side effects in `single_crystal_files` and
+  `phasesmith-workflows`, and bound `single_crystal_files` PONI (1 MiB) and JSON
+  (64 MiB) host reads.
+- Move citrate benchmark scripts that import `phasesmith.validation` out of
+  `oracle/scripts/` into `benchmarks/`, enforce oracle isolation across all
+  `oracle/scripts/*.py`, align `CITATION.cff` with `scripts/release_version.py`,
+  and tighten CI `--locked`, feature-matrix, and `cmake` setup.
+- Isolate all remaining detached PyO3 numerical bindings from concurrent Python
+  buffer mutations by copying NumPy inputs into owned Rust snapshots before
+  releasing the GIL.
+- Harden core, crystallographic, engine, and single-crystal numerical
+  boundaries against integer overflows (`determinant_i32`, anisotropic HKL
+  transforms, metric RREF), small-`tail_log` TOF normalization cancellation,
+  subnormal/underflow `NaN`/`+inf` outputs, `row_search` and `physical_fields`
+  panics, and unbounded pre-validation allocations.
+- Make Python `save_bundle` overwrites and native `write_numeric_npz` writes
+  atomic/rollback-safe, switch `phasesmith-io` file readers from `metadata`
+  pre-checks to bounded `.take(...)` reads, cap upfront ZIP buffer allocation
+  in `phasesmith-persistence`, and enforce streaming size limits on Python ZIP
+  reads.
+
 ## 0.9.0
 
 - Calculate ordered batches of monochromatic X-ray powder sticks with

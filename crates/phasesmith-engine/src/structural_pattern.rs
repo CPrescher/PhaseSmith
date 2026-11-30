@@ -74,7 +74,7 @@ pub fn calculate_monochromatic_reflection_geometry(
         }
         let root_q = q_value.sqrt();
         let sin_theta = 0.5 * instrument.wavelength_angstrom * root_q;
-        if !(0.0..1.0).contains(&sin_theta) {
+        if !sin_theta.is_finite() || sin_theta <= 0.0 || sin_theta >= 1.0 {
             return Err(StructuralPatternError::ReflectionOutsideAngularDomain);
         }
         d_spacing_angstrom.push(root_q.recip());
@@ -301,6 +301,39 @@ struct PreparationKey {
     correction: IntegratedIntensityCorrectionModel,
 }
 
+impl PreparationKey {
+    fn from_input(cell: UnitCell, input: &StructuralPatternInputView<'_>) -> Self {
+        Self {
+            cell,
+            hkl: input.hkl.to_vec(),
+            species: input
+                .scattering_species
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            real: input.scattering_real_offset.to_vec(),
+            imag: input.scattering_imag_offset.to_vec(),
+            scattering: input.scattering_model,
+            correction: input.correction_model,
+        }
+    }
+
+    fn matches(&self, cell: UnitCell, input: &StructuralPatternInputView<'_>) -> bool {
+        self.cell == cell
+            && self.scattering == input.scattering_model
+            && self.correction == input.correction_model
+            && self.hkl.as_slice() == input.hkl
+            && self.real.as_slice() == input.scattering_real_offset
+            && self.imag.as_slice() == input.scattering_imag_offset
+            && self.species.len() == input.scattering_species.len()
+            && self
+                .species
+                .iter()
+                .zip(input.scattering_species)
+                .all(|(left, right)| left.as_str() == *right)
+    }
+}
+
 struct PreparedTables {
     geometry: Vec<(f64, [f64; CELL_PARAMETER_COUNT])>,
     scattering: ScatteringBatch,
@@ -308,8 +341,7 @@ struct PreparedTables {
 }
 
 struct PreparedNumerics {
-    scattering: ScatteringBatch,
-    correction: IntegratedIntensityCorrection,
+    tables: Arc<PreparedTables>,
     d_spacing: Vec<f64>,
     two_theta_deg: Vec<f64>,
     d_two_theta_d_cell: Vec<[f64; CELL_PARAMETER_COUNT]>,
@@ -389,26 +421,13 @@ fn prepared_tables(
     input: &StructuralPatternInputView<'_>,
     cache: Option<&StructuralPreparationCache>,
 ) -> Result<Arc<PreparedTables>, StructuralPatternError> {
-    let key = PreparationKey {
-        cell,
-        hkl: input.hkl.to_vec(),
-        species: input
-            .scattering_species
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        real: input.scattering_real_offset.to_vec(),
-        imag: input.scattering_imag_offset.to_vec(),
-        scattering: input.scattering_model,
-        correction: input.correction_model,
-    };
     if let Some(cache) = cache
         && let Some((_, tables)) = cache
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|(candidate, _)| candidate == &key)
+            .find(|(candidate, _)| candidate.matches(cell, input))
     {
         return Ok(Arc::clone(tables));
     }
@@ -447,10 +466,14 @@ fn prepared_tables(
         correction,
     });
     if let Some(cache) = cache {
+        let key = PreparationKey::from_input(cell, input);
         let mut entries = cache
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, existing)) = entries.iter().find(|(candidate, _)| candidate == &key) {
+            return Ok(Arc::clone(existing));
+        }
         if entries.len() == 32 {
             entries.remove(0);
         }
@@ -519,12 +542,12 @@ impl PreparedNumerics {
             u_iso_angstrom2: input.u_iso_angstrom2,
             anisotropic_mask: input.anisotropic_mask,
             u_aniso_cif_angstrom2: input.u_aniso_cif_angstrom2,
-            scattering_real: &self.scattering.real,
-            scattering_imag: &self.scattering.imag,
-            d_scattering_real_d_s: &self.scattering.d_real_d_s,
-            d_scattering_imag_d_s: &self.scattering.d_imag_d_s,
-            correction: &self.correction.values,
-            d_correction_d_q_squared: &self.correction.d_values_d_q_squared,
+            scattering_real: &self.tables.scattering.real,
+            scattering_imag: &self.tables.scattering.imag,
+            d_scattering_real_d_s: &self.tables.scattering.d_real_d_s,
+            d_scattering_imag_d_s: &self.tables.scattering.d_imag_d_s,
+            correction: &self.tables.correction.values,
+            d_correction_d_q_squared: &self.tables.correction.d_values_d_q_squared,
             scale: input.scale,
             coordinate_tolerance: input.coordinate_tolerance,
         }
@@ -922,7 +945,7 @@ fn prepare_cached(
         }
         let root_q = q_value.sqrt();
         let sin_theta = 0.5 * input.instrument.wavelength_angstrom * root_q;
-        if !(0.0..1.0).contains(&sin_theta) {
+        if !sin_theta.is_finite() || sin_theta <= 0.0 || sin_theta >= 1.0 {
             return Err(StructuralPatternError::ReflectionOutsideAngularDomain);
         }
         let theta = sin_theta.asin();
@@ -957,8 +980,7 @@ fn prepare_cached(
         }
     }
     Ok(PreparedNumerics {
-        scattering: tables.scattering.clone(),
-        correction: tables.correction.clone(),
+        tables,
         d_spacing,
         two_theta_deg,
         d_two_theta_d_cell,
@@ -1022,32 +1044,38 @@ fn append_instrument_derivatives(
         + usize::from(prepared.d_two_theta_d_sample_displacement.is_some())
         + usize::from(prepared.d_two_theta_d_displace_x.is_some())
         + usize::from(prepared.d_two_theta_d_displace_y.is_some());
+    let overflow =
+        || StructuralPatternError::Contributions(CwContributionsError::AllocationOverflow);
     let global = accumulation
         .derivatives
         .global
         .as_mut()
-        .expect("CW contribution accumulation always has global derivatives");
+        .ok_or_else(overflow)?;
+    let extra_values = extra_count.checked_mul(sample_count).ok_or_else(overflow)?;
     let old_values = std::mem::take(&mut global.values);
+    let combined_len = old_values
+        .len()
+        .checked_add(extra_values)
+        .ok_or_else(overflow)?;
     let mut combined = Vec::new();
-    combined
-        .try_reserve(old_values.len() + extra_count * sample_count)
-        .map_err(|_| {
-            StructuralPatternError::Contributions(CwContributionsError::AllocationOverflow)
-        })?;
-    let mut wavelength = vec![0.0; sample_count];
-    let mut zero_shift = vec![0.0; sample_count];
+    combined.try_reserve(combined_len).map_err(|_| overflow())?;
+    let mut wavelength = zeroed_values(sample_count)?;
+    let mut zero_shift = zeroed_values(sample_count)?;
     let mut sample_displacement = prepared
         .d_two_theta_d_sample_displacement
         .as_ref()
-        .map(|_| vec![0.0; sample_count]);
+        .map(|_| zeroed_values(sample_count))
+        .transpose()?;
     let mut displace_x = prepared
         .d_two_theta_d_displace_x
         .as_ref()
-        .map(|_| vec![0.0; sample_count]);
+        .map(|_| zeroed_values(sample_count))
+        .transpose()?;
     let mut displace_y = prepared
         .d_two_theta_d_displace_y
         .as_ref()
-        .map(|_| vec![0.0; sample_count]);
+        .map(|_| zeroed_values(sample_count))
+        .transpose()?;
     let local = &accumulation.derivatives.local;
     for reflection in 0..local.peak_count() {
         #[allow(clippy::cast_precision_loss)]
@@ -1055,7 +1083,7 @@ fn append_instrument_derivatives(
         let d_intensity_d_wavelength = input.scale
             * multiplicity
             * structure_factors.f_squared[reflection]
-            * prepared.correction.d_values_d_wavelength[reflection];
+            * prepared.tables.correction.d_values_d_wavelength[reflection];
         let begin = local.offsets[reflection];
         let end = local.offsets[reflection + 1];
         for active in begin..end {

@@ -655,3 +655,122 @@ def test_every_automation_contract_has_a_versioned_schema() -> None:
         assert schema["additionalProperties"] is False
         stored = Path(__file__).parents[1] / "schemas" / "automation" / f"{name}-v1.schema.json"
         assert json.loads(stored.read_text(encoding="utf-8")) == schema
+
+
+def test_write_json_exclusive_fallback_when_hard_links_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import os
+
+    def unsupported_link(_src: object, _dst: object) -> None:
+        raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+    target = tmp_path / "record.json"
+    automation._write_json(target, {"ok": True}, overwrite=False)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+    with pytest.raises(automation.AutomationError) as error:
+        automation._write_json(target, {"ok": False}, overwrite=False)
+    assert error.value.code == "output.exists"
+
+    # If writing to the exclusively created fallback file fails, clean up the partial file so a
+    # subsequent retry succeeds instead of failing with output.exists.
+    failing_target = tmp_path / "retryable.json"
+    real_open = os.open
+    real_fdopen = os.fdopen
+    captured_exclusive_fd: list[int] = []
+
+    def tracking_open(path: object, flags: int, mode: int = 0o777) -> int:
+        fd = real_open(path, flags, mode)
+        if Path(str(path)) == failing_target:
+            captured_exclusive_fd.append(fd)
+        return fd
+
+    class _FailingStream:
+        def __init__(self, wrapped: object) -> None:
+            self._wrapped = wrapped
+
+        def __enter__(self) -> _FailingStream:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._wrapped.close()  # type: ignore[attr-defined]
+
+        def write(self, _text: str) -> int:
+            raise OSError("simulated disk full during fallback write")
+
+    def failing_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        stream = real_fdopen(fd, *args, **kwargs)
+        if fd in captured_exclusive_fd:
+            return _FailingStream(stream)
+        return stream
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError, match="simulated disk full"):
+        automation._write_json(failing_target, {"ok": True}, overwrite=False)
+    assert len(captured_exclusive_fd) == 1
+    assert not failing_target.exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(os, "link", unsupported_link)
+    automation._write_json(failing_target, {"ok": True}, overwrite=False)
+    assert json.loads(failing_target.read_text(encoding="utf-8")) == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: phasesmith.OperationCancelled("user cancelled"),
+        lambda: MemoryError("simulated oom"),
+    ],
+)
+def test_automation_propagates_cancellation_and_memory_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory,
+) -> None:
+    spec = _spec(tmp_path)
+    plan = automation.plan_workflow(spec)
+
+    def raise_in_load(_path: Path) -> object:
+        raise exc_factory()
+
+    expected_type = type(exc_factory())
+    monkeypatch.setattr(phasesmith.RietveldProject, "load", staticmethod(raise_in_load))
+    with pytest.raises(expected_type):
+        automation._load_project(spec.project_path)
+    monkeypatch.undo()
+
+    def raise_in_refine_recipe(_self: object, *_args: object, **_kwargs: object) -> object:
+        raise exc_factory()
+
+    monkeypatch.setattr(phasesmith.RietveldProject, "refine_recipe", raise_in_refine_recipe)
+    with pytest.raises(expected_type):
+        automation.run_workflow(plan, approval_plan_id=plan.plan_id)
+    monkeypatch.undo()
+
+    # Build a resumable checkpoint so resume_workflow reaches project.refine().
+    project = phasesmith.RietveldProject.load(spec.project_path)
+    project.options = replace(
+        project.options,
+        limits=RefinementLimits(max_iterations=1, max_evaluations=2),
+    )
+    project.refine()
+    resumable_dir = tmp_path / "resumable-project"
+    project.save(resumable_dir)
+    resume_spec = automation.WorkflowSpec(
+        "resume-cancel-test",
+        resumable_dir,
+        tmp_path / "resume-output",
+        RefinementLimits(50, 500, None, 20),
+    )
+    resume_plan = automation.plan_workflow(resume_spec)
+    assert resume_plan.can_resume
+
+    def raise_in_refine(_self: object, *_args: object, **_kwargs: object) -> object:
+        raise exc_factory()
+
+    monkeypatch.setattr(phasesmith.RietveldProject, "refine", raise_in_refine)
+    with pytest.raises(expected_type):
+        automation.resume_workflow(resume_plan, approval_plan_id=resume_plan.plan_id)

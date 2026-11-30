@@ -9,6 +9,7 @@ physical models or parameter authorization.
 from __future__ import annotations
 
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ from typing import Literal
 
 import numpy as np
 
+from .control import OperationCancelled
 from .io.cif import read_cif
 from .io.powder import PowderFormat, read_powder_data
 from .project import RietveldProject
@@ -1031,9 +1033,9 @@ def run_workflow(
     project.options = replace(project.options, limits=plan.spec.limits)
     try:
         workflow = project.refine_recipe(recipe, logger=logger)
+    except (AutomationError, OperationCancelled, MemoryError):
+        raise
     except Exception as error:
-        if isinstance(error, AutomationError):  # pragma: no cover - defensive
-            raise
         raise AutomationError(
             "workflow.execution_failed",
             "PhaseSmith could not execute the approved workflow",
@@ -1127,6 +1129,8 @@ def resume_workflow(
     project.options = replace(project.options, limits=plan.spec.limits)
     try:
         refinement_result = project.refine(logger=logger)
+    except (AutomationError, OperationCancelled, MemoryError):
+        raise
     except Exception as error:
         raise AutomationError(
             "resume.execution_failed",
@@ -2888,6 +2892,8 @@ def _read_json(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> dict[str, obj
 def _load_project(path: Path) -> RietveldProject:
     try:
         return RietveldProject.load(path)
+    except (AutomationError, OperationCancelled, MemoryError):
+        raise
     except Exception as error:
         raise AutomationError(
             "project.load_failed",
@@ -2986,7 +2992,33 @@ def _write_json(path: Path, record: object, *, overwrite: bool) -> None:
                     "refusing to overwrite output",
                     path=str(path),
                 ) from error
+            except OSError as error:
+                if error.errno not in {
+                    errno.EPERM,
+                    errno.EXDEV,
+                    errno.ENOTSUP,
+                    errno.EOPNOTSUPP,
+                }:
+                    raise
+                try:
+                    exclusive_fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                except FileExistsError as exists_error:
+                    raise AutomationError(
+                        "output.exists",
+                        "refusing to overwrite output",
+                        path=str(path),
+                    ) from exists_error
+                stream = None
+                try:
+                    stream = os.fdopen(exclusive_fd, "w", encoding="utf-8")
+                    with stream:
+                        stream.write(encoded)
+                except BaseException:
+                    if stream is None:
+                        os.close(exclusive_fd)
+                    path.unlink(missing_ok=True)
+                    raise
             temporary.unlink()
-    except Exception:
+    except BaseException:
         temporary.unlink(missing_ok=True)
         raise
