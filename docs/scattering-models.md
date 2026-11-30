@@ -118,6 +118,44 @@ The generated native record retains the source value, standard uncertainty
 when present, natural/isotope identity, and energy-dependent flag. Only the
 real `b_c` value participates in this baseline amplitude.
 
+## Neutral-atom elastic electron scattering
+
+The built-in elastic electron model uses the Lobato--Van Dyck five-term
+hydrogenic rational fit for neutral atoms (`Z = 1..103`, `H`..`Lr`):
+
+```text
+q = 2 s = 1 / d
+f_e^(0)(s) = sum(i=1..5) a_i (2 + b_i q^2) / (1 + b_i q^2)^2
+df_e^(0)/ds = -8 s sum(i=1..5) a_i b_i (3 + b_i q^2) / (1 + b_i q^2)^3
+```
+
+`f_e^(0)(s)` is real and measured in ångströms (`Å`), obeying both finite
+zero-angle atomic polarizability limits at `s = 0` and exact asymptotic
+Rutherford/Mott--Bethe `1 / s^2` decay at large `s` without a `6 Å⁻¹` upper
+cutoff. At accelerating voltage `U`, relativistic kinematics scales elastic
+electron scattering amplitudes and `df_e/ds` by the Lorentz factor
+`gamma = 1 + e U / (m_e c^2)` (`PreparedElectronScattering::with_relativistic_gamma`).
+
+The committed table (`ELECTRON_TABLE_FNV64 = 0x1a2da3f3c05bfb18`, 103 rows) is
+generated from:
+
+- upstream: `diffBloch`,
+  <https://github.com/Differentiable-Electron-Crystallography/diffBloch>;
+- pinned commit: `745a7579c51ff3b39a02496c11de1ef177320ded`;
+- source file: `src/diffBloch/core/data/lobato.json`;
+- source SHA-256:
+  `60bd24a19d4fb7eac18d22785895529e5c3e05249bff6a02433c323de850b7d9`;
+- upstream status: MIT license;
+- scientific source: I. Lobato and D. Van Dyck, *Acta Crystallographica A*
+  **70**, 636--649 (2014), DOI `10.1107/S205327331401643X`.
+
+In `phasesmith-crystallography::electron`, this elastic scattering kernel is
+paired with CODATA 2022 relativistic electron kinematics (`ElectronBeam`),
+exact thin-foil excitation-error `sinc^2(pi t s_g)` shape factors, many-beam
+Hermitian Bloch-wave dynamical selected-area electron diffraction
+(`PreparedElectronCrystal` / `PreparedSaedOrientation`), and Blackman two-beam
+dynamical crystallite-thickness corrections (`blackman_two_beam_factor`).
+
 ## Deterministic generation
 
 `tools/generate_scattering_tables.py` accepts two local upstream checkouts. It

@@ -6,8 +6,8 @@ use phasesmith_core::{
     ConstantWavelengthInstrument, CwContributionsView, FcjGeometry, SupportPolicy,
 };
 use phasesmith_crystallography::{
-    IntegratedIntensityCorrectionModel, PreparedNeutronScattering, PreparedXrayScattering,
-    SpaceGroup, UnitCell,
+    IntegratedIntensityCorrectionModel, PreparedElectronScattering, PreparedNeutronScattering,
+    PreparedXrayScattering, SpaceGroup, UnitCell,
 };
 use phasesmith_execution::ExecutionContext;
 
@@ -324,6 +324,10 @@ fn validate_definition(
             PreparedNeutronScattering::new(definition.scattering_species.iter().map(String::as_str))
                 .map(|_| ())
         }
+        BuiltInScatteringModel::ElectronElastic => PreparedElectronScattering::new(
+            definition.scattering_species.iter().map(String::as_str),
+        )
+        .map(|_| ()),
     }
     .map_err(StructuralPatternError::Scattering)
 }
@@ -544,5 +548,49 @@ mod tests {
                 polarization: 0.7,
             }
         );
+    }
+
+    #[test]
+    fn electron_elastic_phase_evaluates_and_rejects_dispersion_offsets() {
+        use phasesmith_core::{OwnedCwContributions, ProfileAccuracy};
+        let mut electron_def = definition();
+        electron_def.scattering_model = BuiltInScatteringModel::ElectronElastic;
+        let phase =
+            PreparedStructuralPhase::new(electron_def.clone(), ExecutionContext::serial()).unwrap();
+        let x = vec![0.25, 0.28, 0.30, 0.32];
+        let contributions = OwnedCwContributions::neutral(1);
+        let input = PreparedStructuralPatternInputView {
+            x_deg: &x,
+            instrument: ConstantWavelengthInstrument {
+                wavelength_angstrom: 0.0251,
+                u_deg2: 1.0e-4,
+                v_deg2: 0.0,
+                w_deg2: 1.0e-4,
+                x_deg: 0.0,
+                y_deg: 1.0e-3,
+            },
+            axial_geometry: None,
+            position_correction: MonochromaticPositionCorrection {
+                zero_shift_deg: 0.0,
+                bragg_brentano_mm: None,
+                debye_scherrer_micrometre: None,
+            },
+            contributions: contributions.as_view(),
+            support: SupportPolicy::FwhmMultiple(30.0),
+            profile_accuracy: ProfileAccuracy::default(),
+            calculate_axial_derivatives: false,
+        };
+        let dense = phase.linearize(&input).unwrap();
+        assert!(dense.result.structure_factors.f_squared[0] > 0.0);
+
+        let mut with_offsets = electron_def;
+        with_offsets.scattering_real_offset = vec![0.1];
+        with_offsets.scattering_imag_offset = vec![0.0];
+        let phase_with_offsets =
+            PreparedStructuralPhase::new(with_offsets, ExecutionContext::serial()).unwrap();
+        assert!(matches!(
+            phase_with_offsets.linearize(&input),
+            Err(StructuralPatternError::UnsupportedScatteringOffset)
+        ));
     }
 }

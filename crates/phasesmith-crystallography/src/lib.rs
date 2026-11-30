@@ -33,7 +33,11 @@
 //!   site expansion, and metric constraints.
 //! - [`reflection`] performs bounded reflection generation and absence/family
 //!   handling.
-//! - [`scattering`] prepares tabulated X-ray and neutron scattering amplitudes.
+//! - [`scattering`] prepares tabulated X-ray, neutron, and Lobato--Van Dyck
+//!   electron scattering amplitudes.
+//! - [`electron`] provides relativistic electron kinematics, Blackman two-beam
+//!   powder corrections, and thin-foil kinematical and many-beam Bloch-wave
+//!   SAED kernels.
 //! - [`structure_factor`] provides values, dense Jacobians, JVPs, and VJPs for
 //!   general symmetry; [`p1`] provides the specialized P1 path.
 //! - [`intensity_correction`] applies explicit integrated-intensity models.
@@ -44,6 +48,8 @@
 //! derivative equations in one place.
 
 pub mod cell;
+pub mod electron;
+mod hermitian;
 pub mod intensity_correction;
 pub mod p1;
 pub mod powder_structure_factor;
@@ -53,6 +59,12 @@ pub mod structure_factor;
 pub mod symmetry;
 
 pub use cell::{CELL_PARAMETER_COUNT, CellError, CellGeometry, Matrix3, UnitCell};
+pub use electron::{
+    BOHR_RADIUS_ANGSTROM, ELECTRON_REST_MASS_KEV, ElectronBeam, ElectronError, ElectronP1SitesView,
+    PLANCK_C_KEV_ANGSTROM, PreparedElectronCrystal, PreparedSaedOrientation, SaedBeamResult,
+    SaedGeometry, SaedMode, SaedPattern, apply_blackman_powder_intensities,
+    blackman_two_beam_factor, centering_translations_from_space_group,
+};
 pub use intensity_correction::{
     IntegratedIntensityCorrection, IntegratedIntensityCorrectionError,
     IntegratedIntensityCorrectionModel,
@@ -66,10 +78,12 @@ pub use reflection::{
     GeneratedReflection, PreparedReflectionGenerator, ReflectionGenerationError, ReflectionRange,
 };
 pub use scattering::{
-    NEUTRON_TABLE_PROVENANCE, NeutronSpeciesMetadata, PreparedNeutronScattering,
+    ELECTRON_TABLE_PROVENANCE, ElectronSpeciesMetadata, NEUTRON_TABLE_PROVENANCE,
+    NeutronSpeciesMetadata, PreparedElectronScattering, PreparedNeutronScattering,
     PreparedXrayScattering, ScatteringAmplitudeUnit, ScatteringBatch, ScatteringError,
     ScatteringTableProvenance, XRAY_MAX_S_INVERSE_ANGSTROM, XRAY_TABLE_PROVENANCE,
-    XraySpeciesMetadata, neutron_species_metadata, xray_species_metadata,
+    XraySpeciesMetadata, electron_species_metadata, neutron_species_metadata,
+    xray_species_metadata,
 };
 pub use structure_factor::{
     StructureFactorBatchError, StructureFactorBatchView, StructureFactorDenseResult,

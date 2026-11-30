@@ -50,6 +50,23 @@ fn native_project_round_trips_every_current_domain_field() {
 }
 
 #[test]
+fn electron_elastic_scattering_model_round_trips_in_project_bundle() {
+    let directory = temporary_path("electron-round-trip");
+    let mut expected = project();
+    expected.phases.push(phase(
+        "gamma-electron",
+        BuiltInScatteringModel::ElectronElastic,
+        IntegratedIntensityCorrectionModel::Neutral,
+        Vec::new(),
+        false,
+    ));
+    save_project(&directory, &expected, ProjectSaveOptions::default()).unwrap();
+    let loaded = load_project(&directory, ProjectReadLimits::default()).unwrap();
+    assert_eq!(loaded, expected);
+    cleanup(directory);
+}
+
+#[test]
 fn overwrite_replaces_only_owned_files_and_preserves_unrelated_content() {
     let directory = temporary_path("overwrite");
     let mut first = project();

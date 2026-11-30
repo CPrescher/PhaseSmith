@@ -76,6 +76,12 @@ class ScatteringSpecies:
             return self.element_symbol
         return f"{self.element_symbol}-{self.isotope}"
 
+    @property
+    def electron_key(self) -> str:
+        """Return the neutral-atom Lobato--Van Dyck symbol for this species."""
+
+        return self.element_symbol
+
     @classmethod
     def from_atom_site(cls, site: AtomSite) -> ScatteringSpecies:
         """Preserve one CIF site's element/isotope/charge and specialist X-ray state."""
@@ -131,9 +137,13 @@ class ScatteringProviderDescriptor:
             or any(character.isspace() for character in self.provider_version)
         ):
             raise ValueError("provider_version must be a non-empty token")
-        if self.probe not in ("xray", "neutron"):
-            raise ValueError("probe must be xray or neutron")
-        expected_unit = "electrons" if self.probe == "xray" else "fm"
+        if self.probe not in ("xray", "neutron", "electron"):
+            raise ValueError("probe must be xray, neutron, or electron")
+        expected_unit = {
+            "xray": "electrons",
+            "neutron": "fm",
+            "electron": "angstroms",
+        }[self.probe]
         if self.amplitude_unit != expected_unit:
             raise ValueError(f"{self.probe} provider amplitude_unit must be {expected_unit}")
         if not isinstance(self.api_version, int) or self.api_version <= 0:
@@ -274,6 +284,13 @@ XRAY_FIXED_DISPERSION_DESCRIPTOR = ScatteringProviderDescriptor(
     "1",
     "xray",
     "electrons",
+    thread_safe=True,
+)
+ELECTRON_ELASTIC_DESCRIPTOR = ScatteringProviderDescriptor(
+    "phasesmith.electron.lobato_van_dyck",
+    "2014+diffbloch-745a7579",
+    "electron",  # type: ignore[arg-type]
+    "angstroms",  # type: ignore[arg-type]
     thread_safe=True,
 )
 
@@ -445,6 +462,95 @@ class NeutronNuclear:
         return self.prepare(context.species).evaluate(context.s_inverse_angstrom)
 
 
+class PreparedElectronElastic:
+    """Exact species cache for repeated Lobato--Van Dyck elastic electron evaluation."""
+
+    __slots__ = ("_native", "_species")
+    descriptor = ELECTRON_ELASTIC_DESCRIPTOR
+
+    def __init__(
+        self,
+        species: tuple[ScatteringSpecies, ...] | list[ScatteringSpecies],
+        *,
+        relativistic_gamma: float = 1.0,
+    ) -> None:
+        """Resolve neutral element symbols once in the native Lobato--Van Dyck table."""
+
+        identities = tuple(species)
+        if any(not isinstance(value, ScatteringSpecies) for value in identities):
+            raise TypeError("species must contain ScatteringSpecies values")
+        self._species = identities
+        self._native = _core._PreparedElectronScattering(
+            [value.electron_key for value in identities],
+            float(relativistic_gamma),
+        )
+
+    @property
+    def species(self) -> tuple[ScatteringSpecies, ...]:
+        """Return the immutable species order represented by native columns."""
+
+        return self._species
+
+    @property
+    def unique_species_count(self) -> int:
+        """Return the number of distinct native table rows evaluated."""
+
+        return int(self._native.unique_species_count)
+
+    @property
+    def relativistic_gamma(self) -> float:
+        """Return the relativistic Lorentz factor ``gamma >= 1`` scaling amplitudes."""
+
+        return float(self._native.relativistic_gamma)
+
+    def evaluate(self, s_inverse_angstrom: ArrayLike) -> ScatteringFactorBatch:
+        """Evaluate all reflections with the cached exact species rows."""
+
+        s = _s_vector(s_inverse_angstrom)
+        real, imag, d_real, d_imag = self._native.evaluate(s)
+        return ScatteringFactorBatch(real + 1j * imag, d_real + 1j * d_imag, self.descriptor)
+
+
+@dataclass(frozen=True, slots=True)
+class ElectronElastic:
+    """Built-in Lobato--Van Dyck (2014) neutral-atom elastic electron provider."""
+
+    relativistic_gamma: float = 1.0
+    descriptor = ELECTRON_ELASTIC_DESCRIPTOR
+
+    def __post_init__(self) -> None:
+        gamma = float(self.relativistic_gamma)
+        if not np.isfinite(gamma) or gamma < 1.0:
+            raise ValueError("relativistic_gamma must be finite and >= 1.0")
+        object.__setattr__(self, "relativistic_gamma", gamma)
+
+    @classmethod
+    def from_voltage_kv(cls, voltage_kv: float) -> ElectronElastic:
+        """Construct with the relativistic Lorentz factor for ``voltage_kv``."""
+
+        _, _, gamma, _ = _core.electron_beam_from_voltage_kv(float(voltage_kv))
+        return cls(relativistic_gamma=gamma)
+
+    @classmethod
+    def from_wavelength_angstrom(cls, wavelength_angstrom: float) -> ElectronElastic:
+        """Construct with the relativistic Lorentz factor for ``wavelength_angstrom``."""
+
+        _, _, gamma, _ = _core.electron_beam_from_wavelength_angstrom(float(wavelength_angstrom))
+        return cls(relativistic_gamma=gamma)
+
+    def prepare(
+        self, species: tuple[ScatteringSpecies, ...] | list[ScatteringSpecies]
+    ) -> PreparedElectronElastic:
+        """Resolve exact neutral element symbols once for repeated evaluation."""
+
+        return PreparedElectronElastic(tuple(species), relativistic_gamma=self.relativistic_gamma)
+
+    def evaluate(self, context: ScatteringContext) -> ScatteringFactorBatch:
+        """Evaluate one complete context through a temporary prepared cache."""
+
+        return self.prepare(context.species).evaluate(context.s_inverse_angstrom)
+
+
 @dataclass(frozen=True, slots=True)
 class ScatteringTableProvenance:
     """Native generated-table source and integrity metadata."""
@@ -491,6 +597,22 @@ def neutron_species_metadata(key: str) -> NeutronSpeciesMetadata | None:
     return None if record is None else NeutronSpeciesMetadata(*record)
 
 
+@dataclass(frozen=True, slots=True)
+class ElectronSpeciesMetadata:
+    """Metadata for one exact Lobato--Van Dyck neutral-atom element key."""
+
+    key: str
+    atomic_number: int
+
+
+def electron_species_metadata(key: str) -> ElectronSpeciesMetadata | None:
+    """Inspect one exact native Lobato--Van Dyck element without evaluating a batch."""
+
+    record = _core.electron_scattering_species_metadata(key)
+    return None if record is None else ElectronSpeciesMetadata(*record)
+
+
 _XRAY_PROVENANCE, _NEUTRON_PROVENANCE = _core.scattering_table_provenance()
 XRAY_TABLE_PROVENANCE = ScatteringTableProvenance(*_XRAY_PROVENANCE)
 NEUTRON_TABLE_PROVENANCE = ScatteringTableProvenance(*_NEUTRON_PROVENANCE)
+ELECTRON_TABLE_PROVENANCE = ScatteringTableProvenance(*_core.electron_scattering_table_provenance())

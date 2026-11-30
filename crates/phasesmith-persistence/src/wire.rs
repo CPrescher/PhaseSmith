@@ -203,6 +203,7 @@ struct WireSymmetryOperation {
 enum WireScatteringModel {
     XrayNonResonant,
     NeutronNuclear,
+    ElectronElastic,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -604,6 +605,7 @@ fn encode_phase(
             scattering_model: match definition.scattering_model {
                 BuiltInScatteringModel::XrayNonResonant => WireScatteringModel::XrayNonResonant,
                 BuiltInScatteringModel::NeutronNuclear => WireScatteringModel::NeutronNuclear,
+                BuiltInScatteringModel::ElectronElastic => WireScatteringModel::ElectronElastic,
             },
             correction_model: encode_correction(definition.correction_model),
         },
@@ -973,6 +975,7 @@ fn decode_phase(
         scattering_model: match definition.scattering_model {
             WireScatteringModel::XrayNonResonant => BuiltInScatteringModel::XrayNonResonant,
             WireScatteringModel::NeutronNuclear => BuiltInScatteringModel::NeutronNuclear,
+            WireScatteringModel::ElectronElastic => BuiltInScatteringModel::ElectronElastic,
         },
         correction_model: decode_correction(definition.correction_model),
     };

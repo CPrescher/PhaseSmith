@@ -10,9 +10,9 @@ use phasesmith_core::{
 };
 use phasesmith_crystallography::{
     CellError, IntegratedIntensityCorrection, IntegratedIntensityCorrectionError,
-    IntegratedIntensityCorrectionModel, PreparedNeutronScattering, PreparedXrayScattering,
-    ScatteringBatch, ScatteringError, SpaceGroup, StructureFactorBatchError,
-    StructureFactorBatchView, StructureFactorValues, UnitCell,
+    IntegratedIntensityCorrectionModel, PreparedElectronScattering, PreparedNeutronScattering,
+    PreparedXrayScattering, ScatteringBatch, ScatteringError, SpaceGroup,
+    StructureFactorBatchError, StructureFactorBatchView, StructureFactorValues, UnitCell,
     calculate_powder_structure_factor_intensity_vjp_with_context,
     calculate_powder_structure_factor_jvp_with_context,
     calculate_powder_structure_factor_selected_with_context,
@@ -96,6 +96,8 @@ pub enum BuiltInScatteringModel {
     XrayNonResonant,
     /// Constant bound coherent nuclear-neutron scattering lengths.
     NeutronNuclear,
+    /// Neutral-atom rest-mass Lobato--Van Dyck elastic electron scattering factors.
+    ElectronElastic,
 }
 
 /// Borrowed structure, reflection, profile, and sample-physics inputs.
@@ -453,6 +455,10 @@ fn prepared_tables(
             PreparedNeutronScattering::new(input.scattering_species.iter().copied())
                 .and_then(|model| model.evaluate(&s))
         }
+        BuiltInScatteringModel::ElectronElastic => {
+            PreparedElectronScattering::new(input.scattering_species.iter().copied())
+                .and_then(|model| model.evaluate(&s))
+        }
     }
     .map_err(StructuralPatternError::Scattering)?;
     apply_scattering_offsets(&mut scattering, input);
@@ -501,7 +507,7 @@ fn validate_scattering_offsets(
     {
         return Err(StructuralPatternError::NonFiniteScatteringOffset);
     }
-    if input.scattering_model == BuiltInScatteringModel::NeutronNuclear
+    if input.scattering_model != BuiltInScatteringModel::XrayNonResonant
         && input
             .scattering_real_offset
             .iter()

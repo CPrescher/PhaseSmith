@@ -4,7 +4,7 @@
 #![allow(clippy::used_underscore_items)] // PyO3 registers private `_`-prefixed Python functions.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use npy::ndarray::Array2;
 use npy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
@@ -19,13 +19,15 @@ use phasesmith_core::{
     smooth_bruckner as native_smooth_bruckner, symmetric_pseudo_voigt,
 };
 use phasesmith_engine::crystallography::{
-    CellError, IntegratedIntensityCorrectionModel, NEUTRON_TABLE_PROVENANCE, P1BatchView,
-    PreparedNeutronScattering, PreparedReflectionGenerator, PreparedXrayScattering, Rational,
-    ReflectionRange, ScatteringBatch, SpaceGroup, StructureFactorBatchView,
-    StructureFactorDenseResult, StructureFactorValues, SymmetryOperation, UnitCell,
-    XRAY_TABLE_PROVENANCE, calculate_p1_dense, calculate_p1_intensity_vjp, calculate_p1_jvp,
+    CellError, ELECTRON_TABLE_PROVENANCE, ElectronBeam, ElectronP1SitesView,
+    IntegratedIntensityCorrectionModel, NEUTRON_TABLE_PROVENANCE, P1BatchView,
+    PreparedElectronCrystal, PreparedElectronScattering, PreparedNeutronScattering,
+    PreparedReflectionGenerator, PreparedXrayScattering, Rational, ReflectionRange, SaedGeometry,
+    SaedMode, ScatteringBatch, SpaceGroup, StructureFactorBatchView, StructureFactorDenseResult,
+    StructureFactorValues, SymmetryOperation, UnitCell, XRAY_TABLE_PROVENANCE,
+    blackman_two_beam_factor, calculate_p1_dense, calculate_p1_intensity_vjp, calculate_p1_jvp,
     calculate_structure_factor_dense, calculate_structure_factor_values_with_context,
-    neutron_species_metadata, xray_species_metadata,
+    electron_species_metadata, neutron_species_metadata, xray_species_metadata,
 };
 use phasesmith_engine::{
     BuiltInScatteringModel, MonochromaticPositionCorrection, PreparedStructuralModel,
@@ -412,6 +414,309 @@ impl NativePreparedNeutronScattering {
             .detach(|| self.model.evaluate(&values))
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         scattering_to_numpy(py, result)
+    }
+}
+
+type SaedArrays<'py> = (
+    usize,
+    Bound<'py, PyArray2<i32>>,
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<bool>>,
+);
+
+/// Cached native Lobato--Van Dyck neutral-atom electron species rows.
+#[pyclass(name = "_PreparedElectronScattering")]
+struct NativePreparedElectronScattering {
+    model: PreparedElectronScattering,
+}
+
+#[pymethods]
+impl NativePreparedElectronScattering {
+    #[new]
+    #[pyo3(signature = (species, relativistic_gamma = None))]
+    fn new(species: Vec<String>, relativistic_gamma: Option<f64>) -> PyResult<Self> {
+        let model = PreparedElectronScattering::new(&species)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let model = match relativistic_gamma {
+            Some(gamma) => model
+                .with_relativistic_gamma(gamma)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?,
+            None => model,
+        };
+        Ok(Self { model })
+    }
+
+    #[getter]
+    fn site_count(&self) -> usize {
+        self.model.site_count()
+    }
+
+    #[getter]
+    fn unique_species_count(&self) -> usize {
+        self.model.unique_species_count()
+    }
+
+    #[getter]
+    fn relativistic_gamma(&self) -> f64 {
+        self.model.relativistic_gamma()
+    }
+
+    fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        s_inverse_angstrom: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<ScatteringArrays<'py>> {
+        let values = contiguous_slice(&s_inverse_angstrom, "s_inverse_angstrom")?;
+        let result = py
+            .detach(|| self.model.evaluate(values))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        scattering_to_numpy(py, result)
+    }
+}
+
+/// Cached crystal structure for fast repeated SAED calculations across tilts and thicknesses.
+#[pyclass(name = "_PreparedElectronCrystal")]
+struct NativePreparedElectronCrystal {
+    crystal: Mutex<PreparedElectronCrystal>,
+}
+
+#[pymethods]
+impl NativePreparedElectronCrystal {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        cell_parameters: [f64; 6],
+        fractional_xyz_flat: PyReadonlyArray1<'_, f64>,
+        occupancy: PyReadonlyArray1<'_, f64>,
+        u_iso_angstrom2: PyReadonlyArray1<'_, f64>,
+        anisotropic_mask: PyReadonlyArray1<'_, bool>,
+        u_star_flat: PyReadonlyArray1<'_, f64>,
+        scattering_species: Vec<String>,
+        centering_translations_flat: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<Self> {
+        let cell = UnitCell {
+            a_angstrom: cell_parameters[0],
+            b_angstrom: cell_parameters[1],
+            c_angstrom: cell_parameters[2],
+            alpha_deg: cell_parameters[3],
+            beta_deg: cell_parameters[4],
+            gamma_deg: cell_parameters[5],
+        };
+        let xyz_slice = contiguous_slice(&fractional_xyz_flat, "fractional_xyz_flat")?;
+        let occ_slice = contiguous_slice(&occupancy, "occupancy")?;
+        let u_iso_slice = contiguous_slice(&u_iso_angstrom2, "u_iso_angstrom2")?;
+        let aniso_mask_slice = anisotropic_mask
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("anisotropic_mask must be C-contiguous"))?;
+        let u_star_slice = contiguous_slice(&u_star_flat, "u_star_flat")?;
+        let centering_slice =
+            contiguous_slice(&centering_translations_flat, "centering_translations_flat")?;
+
+        let site_count = occ_slice.len();
+        if xyz_slice.len() != site_count * 3
+            || u_iso_slice.len() != site_count
+            || aniso_mask_slice.len() != site_count
+            || u_star_slice.len() != site_count * 6
+            || scattering_species.len() != site_count
+        {
+            return Err(PyValueError::new_err(
+                "inconsistent P1 site array lengths for electron crystal",
+            ));
+        }
+        if centering_slice.len() % 3 != 0 {
+            return Err(PyValueError::new_err(
+                "centering_translations_flat length must be a multiple of 3",
+            ));
+        }
+        let fractional_xyz = xyz_slice.as_chunks::<3>().0;
+        let u_star: Vec<Option<[f64; 6]>> = aniso_mask_slice
+            .iter()
+            .zip(u_star_slice.as_chunks::<6>().0)
+            .map(|(&mask, &c)| mask.then_some(c))
+            .collect();
+        let centering_translations = centering_slice.as_chunks::<3>().0;
+        let species_refs: Vec<&str> = scattering_species.iter().map(String::as_str).collect();
+
+        let crystal = PreparedElectronCrystal::from_p1_sites(
+            cell,
+            ElectronP1SitesView {
+                fractional_xyz,
+                species: &species_refs,
+                occupancy: occ_slice,
+                u_iso_angstrom2: u_iso_slice,
+                u_star: Some(&u_star),
+                centering_translations,
+            },
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        Ok(Self {
+            crystal: Mutex::new(crystal),
+        })
+    }
+
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments)]
+    fn from_space_group(
+        cell_parameters: [f64; 6],
+        generator: &NativePreparedReflectionGenerator,
+        fractional_xyz_flat: PyReadonlyArray1<'_, f64>,
+        occupancy: PyReadonlyArray1<'_, f64>,
+        u_iso_angstrom2: PyReadonlyArray1<'_, f64>,
+        anisotropic_mask: PyReadonlyArray1<'_, bool>,
+        u_aniso_cif_flat: PyReadonlyArray1<'_, f64>,
+        scattering_species: Vec<String>,
+        coordinate_tolerance: f64,
+    ) -> PyResult<Self> {
+        let cell = UnitCell {
+            a_angstrom: cell_parameters[0],
+            b_angstrom: cell_parameters[1],
+            c_angstrom: cell_parameters[2],
+            alpha_deg: cell_parameters[3],
+            beta_deg: cell_parameters[4],
+            gamma_deg: cell_parameters[5],
+        };
+        let xyz_slice = contiguous_slice(&fractional_xyz_flat, "fractional_xyz_flat")?;
+        let occ_slice = contiguous_slice(&occupancy, "occupancy")?;
+        let u_iso_slice = contiguous_slice(&u_iso_angstrom2, "u_iso_angstrom2")?;
+        let aniso_mask_slice = anisotropic_mask
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("anisotropic_mask must be C-contiguous"))?;
+        let u_aniso_slice = contiguous_slice(&u_aniso_cif_flat, "u_aniso_cif_flat")?;
+
+        let site_count = occ_slice.len();
+        if xyz_slice.len() != site_count * 3
+            || u_iso_slice.len() != site_count
+            || aniso_mask_slice.len() != site_count
+            || u_aniso_slice.len() != site_count * 6
+            || scattering_species.len() != site_count
+        {
+            return Err(PyValueError::new_err(
+                "inconsistent asymmetric site array lengths for electron crystal",
+            ));
+        }
+        let fractional_xyz = xyz_slice.as_chunks::<3>().0;
+        let u_aniso: Vec<Option<[f64; 6]>> = aniso_mask_slice
+            .iter()
+            .zip(u_aniso_slice.as_chunks::<6>().0)
+            .map(|(&mask, &c)| mask.then_some(c))
+            .collect();
+        let species_refs: Vec<&str> = scattering_species.iter().map(String::as_str).collect();
+
+        let crystal = PreparedElectronCrystal::from_space_group(
+            cell,
+            generator.space_group(),
+            fractional_xyz,
+            &species_refs,
+            occ_slice,
+            u_iso_slice,
+            Some(&u_aniso),
+            coordinate_tolerance,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        Ok(Self {
+            crystal: Mutex::new(crystal),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        wavelength_angstrom,
+        orientation_rows,
+        incident_direction_lab,
+        foil_normal_lab,
+        max_g_inv_angstrom,
+        max_excitation_error_inv_angstrom,
+        thickness_angstrom,
+        dynamical = true,
+        max_beams = 96
+    ))]
+    fn calculate_saed<'py>(
+        &self,
+        py: Python<'py>,
+        wavelength_angstrom: f64,
+        orientation_rows: [[f64; 3]; 3],
+        incident_direction_lab: [f64; 3],
+        foil_normal_lab: [f64; 3],
+        max_g_inv_angstrom: f64,
+        max_excitation_error_inv_angstrom: f64,
+        thickness_angstrom: f64,
+        dynamical: bool,
+        max_beams: usize,
+    ) -> PyResult<SaedArrays<'py>> {
+        let beam = ElectronBeam::from_wavelength_angstrom(wavelength_angstrom)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let mode = if dynamical {
+            SaedMode::DynamicalBlochWave { max_beams }
+        } else {
+            SaedMode::KinematicalThinFoil
+        };
+        let geometry = SaedGeometry {
+            beam,
+            orientation_matrix: orientation_rows,
+            incident_direction_lab,
+            foil_normal_lab,
+            g_max_inv_angstrom: max_g_inv_angstrom,
+            s_max_inv_angstrom: max_excitation_error_inv_angstrom,
+            mode,
+        };
+        let pattern = py
+            .detach(|| {
+                let mut guard = self
+                    .crystal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.calculate_saed(geometry, thickness_angstrom)
+            })
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        let count = pattern.beams.len();
+        let mut hkl_flat = Vec::with_capacity(count * 3);
+        let mut g_flat = Vec::with_capacity(count * 3);
+        let mut d_spacing = Vec::with_capacity(count);
+        let mut two_theta = Vec::with_capacity(count);
+        let mut s_g = Vec::with_capacity(count);
+        let mut f_sq = Vec::with_capacity(count);
+        let mut xi_g = Vec::with_capacity(count);
+        let mut intensity = Vec::with_capacity(count);
+        let mut double_diff = Vec::with_capacity(count);
+
+        for item in &pattern.beams {
+            hkl_flat.extend_from_slice(&item.hkl);
+            g_flat.extend_from_slice(&item.g_lab_inv_angstrom);
+            d_spacing.push(item.d_angstrom);
+            two_theta.push(item.two_theta_deg);
+            s_g.push(item.excitation_error_inv_angstrom);
+            f_sq.push(item.f_kin_squared_angstrom2);
+            xi_g.push(item.extinction_distance_angstrom);
+            intensity.push(item.intensity);
+            double_diff.push(item.is_dynamical_double_diffraction);
+        }
+
+        let hkl_arr = Array2::from_shape_vec((count, 3), hkl_flat)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let g_arr = Array2::from_shape_vec((count, 3), g_flat)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+
+        Ok((
+            pattern.coupled_beam_count,
+            hkl_arr.into_pyarray(py),
+            g_arr.into_pyarray(py),
+            d_spacing.into_pyarray(py),
+            two_theta.into_pyarray(py),
+            s_g.into_pyarray(py),
+            f_sq.into_pyarray(py),
+            xi_g.into_pyarray(py),
+            intensity.into_pyarray(py),
+            double_diff.into_pyarray(py),
+        ))
     }
 }
 
@@ -3662,6 +3967,7 @@ fn parse_built_in_scattering_model(model: &str) -> PyResult<BuiltInScatteringMod
     match model {
         "xray_non_resonant" => Ok(BuiltInScatteringModel::XrayNonResonant),
         "neutron_nuclear" => Ok(BuiltInScatteringModel::NeutronNuclear),
+        "electron_elastic" => Ok(BuiltInScatteringModel::ElectronElastic),
         _ => Err(PyValueError::new_err("unknown built-in scattering model")),
     }
 }
@@ -3815,6 +4121,70 @@ fn neutron_scattering_species_metadata(key: &str) -> Option<NeutronMetadataRecor
             value.derived_alias_of,
         )
     })
+}
+
+/// Return generated Lobato--Van Dyck electron scattering table provenance.
+#[pyfunction]
+fn electron_scattering_table_provenance() -> TableProvenanceRecord {
+    (
+        ELECTRON_TABLE_PROVENANCE.name,
+        ELECTRON_TABLE_PROVENANCE.upstream_commit,
+        ELECTRON_TABLE_PROVENANCE.source_sha256,
+        ELECTRON_TABLE_PROVENANCE.table_fnv64,
+        ELECTRON_TABLE_PROVENANCE.row_count,
+    )
+}
+
+/// Return exact Lobato--Van Dyck neutral-atom electron species metadata when a key exists.
+#[pyfunction]
+fn electron_scattering_species_metadata(key: &str) -> Option<(&'static str, u8)> {
+    electron_species_metadata(key).map(|value| (value.key, value.atomic_number))
+}
+
+/// Compute relativistic electron beam kinematics from accelerating voltage in kV.
+#[pyfunction]
+fn electron_beam_from_voltage_kv(voltage_kv: f64) -> PyResult<(f64, f64, f64, f64)> {
+    let beam = ElectronBeam::from_voltage_kv(voltage_kv)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok((
+        beam.voltage_kv(),
+        beam.wavelength_angstrom(),
+        beam.relativistic_gamma(),
+        beam.interaction_constant_sigma_per_volt_angstrom(),
+    ))
+}
+
+/// Compute relativistic electron beam kinematics from relativistic wavelength in ångströms.
+#[pyfunction]
+fn electron_beam_from_wavelength_angstrom(
+    wavelength_angstrom: f64,
+) -> PyResult<(f64, f64, f64, f64)> {
+    let beam = ElectronBeam::from_wavelength_angstrom(wavelength_angstrom)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    Ok((
+        beam.voltage_kv(),
+        beam.wavelength_angstrom(),
+        beam.relativistic_gamma(),
+        beam.interaction_constant_sigma_per_volt_angstrom(),
+    ))
+}
+
+/// Evaluate Blackman two-beam dynamical powder correction factors `C(A)` and `dC/dA`.
+#[pyfunction]
+fn blackman_two_beam_factors<'py>(
+    py: Python<'py>,
+    a_parameters: PyReadonlyArray1<'py, f64>,
+) -> PyResult<CorrectionArrays<'py>> {
+    let values = contiguous_slice(&a_parameters, "a_parameters")?;
+    let mut factors = Vec::with_capacity(values.len());
+    let mut derivatives = Vec::with_capacity(values.len());
+    for &a in values {
+        let (c, dc) = blackman_two_beam_factor(a)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        factors.push(c);
+        derivatives.push(dc);
+    }
+    Ok((factors.into_pyarray(py), derivatives.into_pyarray(py)))
 }
 
 fn cif_error(error: CifIoError) -> PyErr {
@@ -4350,6 +4720,8 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeExecutionPolicy>()?;
     module.add_class::<NativePreparedXrayScattering>()?;
     module.add_class::<NativePreparedNeutronScattering>()?;
+    module.add_class::<NativePreparedElectronScattering>()?;
+    module.add_class::<NativePreparedElectronCrystal>()?;
     module.add_class::<NativePreparedReflectionGenerator>()?;
     module.add_class::<NativeStructuralPhase>()?;
     module.add_class::<NativeStructuralSpectrum>()?;
@@ -4371,12 +4743,26 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(p1_structure_factors_jvp, module)?)?;
     module.add_function(wrap_pyfunction!(p1_structure_factors_vjp, module)?)?;
     module.add_function(wrap_pyfunction!(scattering_table_provenance, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        electron_scattering_table_provenance,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(integrated_intensity_correction, module)?)?;
     module.add_function(wrap_pyfunction!(xray_scattering_species_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(
         neutron_scattering_species_metadata,
         module
     )?)?;
+    module.add_function(wrap_pyfunction!(
+        electron_scattering_species_metadata,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(electron_beam_from_voltage_kv, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        electron_beam_from_wavelength_angstrom,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(blackman_two_beam_factors, module)?)?;
     module.add_function(wrap_pyfunction!(space_group_by_number_for_python, module)?)?;
     module.add_function(wrap_pyfunction!(space_group_by_symbol_for_python, module)?)?;
     module.add_function(wrap_pyfunction!(

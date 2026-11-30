@@ -6,6 +6,12 @@ development versions.
 
 ## Unreleased
 
+- Add neutral-atom Lobato--Van Dyck (2014) elastic electron scattering factors
+  (`PreparedElectronScattering`, `BuiltInScatteringModel::ElectronElastic`),
+  CODATA 2022 relativistic electron beam kinematics (`ElectronBeam`), Blackman
+  two-beam dynamical powder factors (`blackman_two_beam_factor`), and thin-foil
+  kinematical and many-beam Hermitian Bloch-wave dynamical SAED simulation
+  (`PreparedElectronCrystal`, `phasesmith.electron`).
 - Improve Python typing and runtime robustness: add `TYPE_CHECKING` imports and
   `__dir__` to `phasesmith.single_crystal`, type `phasesmith.io.hdf5` and
   `phasesmith.io.numeric_archive`, stream SHA-256 hashing with explicit UTF-8

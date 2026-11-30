@@ -211,3 +211,44 @@ def test_scattering_boundaries_validate_types_shapes_and_metadata() -> None:
     assert phasesmith.NEUTRON_TABLE_PROVENANCE.row_count == 367
     assert phasesmith.XRAY_TABLE_PROVENANCE.upstream_commit.startswith("663d2171")
     assert phasesmith.NEUTRON_TABLE_PROVENANCE.upstream_commit.startswith("182ef63a")
+
+
+def test_electron_lobato_scattering_values_derivatives_and_provenance() -> None:
+    from phasesmith import electron
+
+    assert electron.ELECTRON_TABLE_PROVENANCE.row_count == 103
+    assert electron.ELECTRON_TABLE_PROVENANCE.upstream_commit.startswith("745a7579")
+    assert electron.electron_species_metadata("Si") == electron.ElectronSpeciesMetadata("Si", 14)
+    assert electron.electron_species_metadata("Fe3+") is None
+
+    species = (
+        phasesmith.ScatteringSpecies("H", isotope=2),
+        phasesmith.ScatteringSpecies("C", xray_table_key="Cval"),
+        phasesmith.ScatteringSpecies("Si"),
+        phasesmith.ScatteringSpecies("Fe", charge=3),
+        phasesmith.ScatteringSpecies("Au"),
+    )
+    assert [item.electron_key for item in species] == ["H", "C", "Si", "Fe", "Au"]
+
+    s = np.array([0.0, 0.25, 1.1, 4.5, 12.0])
+    rest = electron.ElectronElastic().prepare(species)
+    batch_rest = rest.evaluate(s)
+    assert np.isclose(batch_rest.amplitudes[0, 2].real, 5.836, atol=1e-4)
+    assert batch_rest.amplitudes.shape == (5, 5)
+    np.testing.assert_array_equal(batch_rest.amplitudes.imag, 0.0)
+    np.testing.assert_array_equal(batch_rest.d_amplitudes_d_s[0], 0.0)
+
+    center = np.array([0.35, 1.25, 8.5])
+    step = 1e-6
+    model_200kv = electron.ElectronElastic.from_voltage_kv(200.0)
+    assert np.isclose(model_200kv.relativistic_gamma, 1.3913902, rtol=1e-6)
+    eval_center = model_200kv.prepare(species).evaluate(center)
+    fd = (
+        model_200kv.prepare(species).evaluate(center + step).amplitudes
+        - model_200kv.prepare(species).evaluate(center - step).amplitudes
+    ) / (2.0 * step)
+    np.testing.assert_allclose(eval_center.d_amplitudes_d_s, fd, rtol=2e-8, atol=2e-9)
+
+    context = phasesmith.ScatteringContext(species, center)
+    checked = phasesmith.evaluate_scattering_provider(model_200kv, context)
+    np.testing.assert_allclose(checked.amplitudes, eval_center.amplitudes)

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generate pinned Rust scattering tables from reviewed public-domain sources."""
+"""Generate pinned Rust scattering tables from reviewed open-source / public-domain sources."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import struct
 import subprocess
@@ -15,8 +16,116 @@ XRAY_COMMIT = "663d2171bd301dc51dbe048cae459934e60347c2"
 XRAY_SHA256 = "047208c2e0e48808cc8a01eaf1e79cd133ba448c583d922ef162000771339089"
 NEUTRON_COMMIT = "182ef63a9ec118ef725aae5bb81860f4ba0fb573"
 NEUTRON_SHA256 = "47c5f841100c91fb1d063be9503d0a1bc35a80ae1e9d0791f387ad05e5589ed9"
+ELECTRON_COMMIT = "745a7579c51ff3b39a02496c11de1ef177320ded"
+ELECTRON_SHA256 = "60bd24a19d4fb7eac18d22785895529e5c3e05249bff6a02433c323de850b7d9"
 FNV_OFFSET = 0xCBF29CE484222325
 FNV_PRIME = 0x100000001B3
+
+ELEMENT_SYMBOLS: tuple[str, ...] = (
+    "H",
+    "He",
+    "Li",
+    "Be",
+    "B",
+    "C",
+    "N",
+    "O",
+    "F",
+    "Ne",
+    "Na",
+    "Mg",
+    "Al",
+    "Si",
+    "P",
+    "S",
+    "Cl",
+    "Ar",
+    "K",
+    "Ca",
+    "Sc",
+    "Ti",
+    "V",
+    "Cr",
+    "Mn",
+    "Fe",
+    "Co",
+    "Ni",
+    "Cu",
+    "Zn",
+    "Ga",
+    "Ge",
+    "As",
+    "Se",
+    "Br",
+    "Kr",
+    "Rb",
+    "Sr",
+    "Y",
+    "Zr",
+    "Nb",
+    "Mo",
+    "Tc",
+    "Ru",
+    "Rh",
+    "Pd",
+    "Ag",
+    "Cd",
+    "In",
+    "Sn",
+    "Sb",
+    "Te",
+    "I",
+    "Xe",
+    "Cs",
+    "Ba",
+    "La",
+    "Ce",
+    "Pr",
+    "Nd",
+    "Pm",
+    "Sm",
+    "Eu",
+    "Gd",
+    "Tb",
+    "Dy",
+    "Ho",
+    "Er",
+    "Tm",
+    "Yb",
+    "Lu",
+    "Hf",
+    "Ta",
+    "W",
+    "Re",
+    "Os",
+    "Ir",
+    "Pt",
+    "Au",
+    "Hg",
+    "Tl",
+    "Pb",
+    "Bi",
+    "Po",
+    "At",
+    "Rn",
+    "Fr",
+    "Ra",
+    "Ac",
+    "Th",
+    "Pa",
+    "U",
+    "Np",
+    "Pu",
+    "Am",
+    "Cm",
+    "Bk",
+    "Cf",
+    "Es",
+    "Fm",
+    "Md",
+    "No",
+    "Lr",
+)
 
 
 @dataclass(frozen=True)
@@ -37,6 +146,14 @@ class NeutronRow:
     uncertainty_fm: float | None
     energy_dependent: bool
     derived_alias_of: str | None = None
+
+
+@dataclass(frozen=True)
+class ElectronRow:
+    key: str
+    atomic_number: int
+    a: tuple[float, float, float, float, float]
+    b: tuple[float, float, float, float, float]
 
 
 def _revision(checkout: Path) -> str:
@@ -172,6 +289,40 @@ def _neutron_rows(source: Path) -> list[NeutronRow]:
     return rows
 
 
+def _electron_rows(source: Path, xray: list[XrayRow]) -> list[ElectronRow]:
+    raw = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or len(raw) != 103:
+        raise ValueError("expected 103 neutral-atom Lobato--Van Dyck records")
+    neutral_xray = {
+        row.atomic_number: row.key
+        for row in xray
+        if row.key.isalpha()
+        and row.key[0].isupper()
+        and len(row.key) <= 2
+        and (len(row.key) == 1 or row.key[1:].islower())
+    }
+    rows: list[ElectronRow] = []
+    for z_text, pair in raw.items():
+        atomic_number = int(z_text)
+        if not (1 <= atomic_number <= len(ELEMENT_SYMBOLS)):
+            raise ValueError(f"out-of-range Lobato atomic number {atomic_number}")
+        symbol = ELEMENT_SYMBOLS[atomic_number - 1]
+        if atomic_number in neutral_xray and neutral_xray[atomic_number] != symbol:
+            raise ValueError(
+                f"symbol mismatch at Z={atomic_number}: {symbol} vs {neutral_xray[atomic_number]}"
+            )
+        if not isinstance(pair, list) or len(pair) != 2 or len(pair[0]) != 5 or len(pair[1]) != 5:
+            raise ValueError(f"malformed Lobato coefficient shape for {symbol}")
+        a = tuple(float(value) for value in pair[0])
+        b = tuple(float(value) for value in pair[1])
+        if any(value <= 0.0 for value in b) or sum(a) <= 0.0:
+            raise ValueError(f"non-physical Lobato parameters for {symbol}")
+        rows.append(ElectronRow(symbol, atomic_number, a, b))
+    if len({row.key for row in rows}) != 103:
+        raise ValueError("expected 103 unique neutral-atom Lobato symbols")
+    return sorted(rows, key=lambda row: row.key)
+
+
 def _fnv_update(value: int, data: bytes) -> int:
     for byte in data:
         value ^= byte
@@ -204,6 +355,16 @@ def _neutron_digest(rows: list[NeutronRow]) -> int:
     return value
 
 
+def _electron_digest(rows: list[ElectronRow]) -> int:
+    value = FNV_OFFSET
+    for row in rows:
+        value = _fnv_update(value, row.key.encode() + b"\0")
+        value = _fnv_update(value, bytes([row.atomic_number]))
+        for number in (*row.a, *row.b):
+            value = _fnv_update(value, struct.pack("<d", number))
+    return value
+
+
 def _float(value: float) -> str:
     result = repr(value)
     return result if any(character in result for character in ".eE") else f"{result}.0"
@@ -221,13 +382,13 @@ def _option_text(value: str | None) -> str:
     return "None" if value is None else f'Some("{value}")'
 
 
-def _render(xray: list[XrayRow], neutron: list[NeutronRow]) -> str:
+def _render(xray: list[XrayRow], neutron: list[NeutronRow], electron: list[ElectronRow]) -> str:
     lines = [
         "//! Generated scattering data; do not edit by hand.",
         "//! See `docs/scattering-models.md` and `tools/generate_scattering_tables.py`.",
         "#![allow(clippy::approx_constant, clippy::unreadable_literal)]",
         "",
-        "use super::{NeutronTableRow, XrayTableRow};",
+        "use super::{ElectronTableRow, NeutronTableRow, XrayTableRow};",
         "",
         f'pub(super) const XRAY_SOURCE_COMMIT: &str = "{XRAY_COMMIT}";',
         "pub(super) const XRAY_SOURCE_SHA256: &str =",
@@ -237,6 +398,10 @@ def _render(xray: list[XrayRow], neutron: list[NeutronRow]) -> str:
         "pub(super) const NEUTRON_SOURCE_SHA256: &str =",
         f'    "{NEUTRON_SHA256}";',
         f"pub(super) const NEUTRON_TABLE_FNV64: u64 = 0x{_neutron_digest(neutron):016x};",
+        f'pub(super) const ELECTRON_SOURCE_COMMIT: &str = "{ELECTRON_COMMIT}";',
+        "pub(super) const ELECTRON_SOURCE_SHA256: &str =",
+        f'    "{ELECTRON_SHA256}";',
+        f"pub(super) const ELECTRON_TABLE_FNV64: u64 = 0x{_electron_digest(electron):016x};",
         "",
         "pub(super) static XRAY_ROWS: &[XrayTableRow] = &[",
     ]
@@ -271,6 +436,22 @@ def _render(xray: list[XrayRow], neutron: list[NeutronRow]) -> str:
                 "    },",
             ]
         )
+    lines.append("];")
+    lines.append("")
+    lines.append("pub(super) static ELECTRON_ROWS: &[ElectronTableRow] = &[")
+    for row in electron:
+        a = ", ".join(_float(value) for value in row.a)
+        b = ", ".join(_float(value) for value in row.b)
+        lines.extend(
+            [
+                "    ElectronTableRow {",
+                f'        key: "{row.key}",',
+                f"        atomic_number: {row.atomic_number},",
+                f"        a: [{a}],",
+                f"        b: [{b}],",
+                "    },",
+            ]
+        )
     lines.extend(["];"])
     return "\n".join(lines) + "\n"
 
@@ -279,6 +460,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--xraydb", type=Path, required=True)
     parser.add_argument("--periodictable", type=Path, required=True)
+    parser.add_argument("--diffbloch", type=Path, required=True)
     parser.add_argument(
         "--output",
         type=Path,
@@ -297,10 +479,20 @@ def main() -> None:
         "periodictable/nsf.py",
         NEUTRON_SHA256,
     )
+    electron_source = _verify_source(
+        arguments.diffbloch,
+        ELECTRON_COMMIT,
+        "src/diffBloch/core/data/lobato.json",
+        ELECTRON_SHA256,
+    )
     xray = _xray_rows(xray_source)
     neutron = _neutron_rows(neutron_source)
-    arguments.output.write_text(_render(xray, neutron), encoding="utf-8")
-    print(f"wrote {len(xray)} X-ray and {len(neutron)} neutron rows to {arguments.output}")
+    electron = _electron_rows(electron_source, xray)
+    arguments.output.write_text(_render(xray, neutron, electron), encoding="utf-8")
+    print(
+        f"wrote {len(xray)} X-ray, {len(neutron)} neutron, and "
+        f"{len(electron)} electron rows to {arguments.output}"
+    )
 
 
 if __name__ == "__main__":

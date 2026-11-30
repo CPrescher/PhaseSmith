@@ -57,6 +57,7 @@ from .sample import (
     StephensOrthorhombicBroadening,
 )
 from .scattering import (
+    ElectronElastic,
     NeutronNuclear,
     XrayFixedDispersion,
     XrayNonResonant,
@@ -140,6 +141,8 @@ def _native_model_configuration(
         scattering_model = "xray_non_resonant"
     elif type(phase.scattering) is NeutronNuclear:
         scattering_model = "neutron_nuclear"
+    elif type(phase.scattering) is ElectronElastic and phase.scattering.relativistic_gamma == 1.0:
+        scattering_model = "electron_elastic"
     else:
         return None
     if type(phase.intensity_correction) is NeutralIntegratedIntensityCorrection:
@@ -209,11 +212,12 @@ def _native_phase(phase: RietveldPhase, execution: ExecutionPolicy) -> object | 
     )
     sites = phase.structure.to_site_batch()
     species = species_from_structure(phase.structure)
-    species_keys = (
-        [value.xray_key for value in species]
-        if scattering_model == "xray_non_resonant"
-        else [value.neutron_key for value in species]
-    )
+    if scattering_model == "xray_non_resonant":
+        species_keys = [value.xray_key for value in species]
+    elif scattering_model == "neutron_nuclear":
+        species_keys = [value.neutron_key for value in species]
+    else:
+        species_keys = [value.electron_key for value in species]
     offsets = (
         phase.scattering.corrections_for(species)
         if type(phase.scattering) is XrayFixedDispersion

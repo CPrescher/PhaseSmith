@@ -1,4 +1,4 @@
-//! Prepared non-resonant X-ray and coherent neutron scattering models.
+//! Prepared non-resonant X-ray, coherent neutron, and elastic electron scattering models.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -6,7 +6,7 @@ use std::fmt::{Display, Formatter};
 #[path = "scattering_data.rs"]
 mod scattering_data;
 
-use scattering_data::{NEUTRON_ROWS, XRAY_ROWS};
+use scattering_data::{ELECTRON_ROWS, NEUTRON_ROWS, XRAY_ROWS};
 
 /// Maximum `sin(theta) / wavelength` supported by the fitted X-ray table.
 pub const XRAY_MAX_S_INVERSE_ANGSTROM: f64 = 6.0;
@@ -34,6 +34,14 @@ struct NeutronTableRow {
     uncertainty_fm: Option<f64>,
     energy_dependent: bool,
     derived_alias_of: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElectronTableRow {
+    key: &'static str,
+    atomic_number: u8,
+    a: [f64; 5],
+    b: [f64; 5],
 }
 
 /// Immutable provenance attached to one generated native table.
@@ -69,6 +77,15 @@ pub const NEUTRON_TABLE_PROVENANCE: ScatteringTableProvenance = ScatteringTableP
     row_count: 367,
 };
 
+/// Provenance for the Lobato--Van Dyck neutral-atom electron scattering table.
+pub const ELECTRON_TABLE_PROVENANCE: ScatteringTableProvenance = ScatteringTableProvenance {
+    name: "diffBloch Lobato-Van Dyck",
+    upstream_commit: scattering_data::ELECTRON_SOURCE_COMMIT,
+    source_sha256: scattering_data::ELECTRON_SOURCE_SHA256,
+    table_fnv64: scattering_data::ELECTRON_TABLE_FNV64,
+    row_count: 103,
+};
+
 /// Amplitude units used by a scattering batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScatteringAmplitudeUnit {
@@ -76,6 +93,8 @@ pub enum ScatteringAmplitudeUnit {
     Electrons,
     /// Femtometres for bound coherent neutron nuclear scattering.
     Femtometres,
+    /// Ångströms for elastic electron scattering amplitudes `f_e`.
+    Angstroms,
 }
 
 /// Reflection-major amplitudes and `s` derivatives.
@@ -83,7 +102,7 @@ pub enum ScatteringAmplitudeUnit {
 pub struct ScatteringBatch {
     /// Real amplitudes, shape `(reflection_count, site_count)` when flattened.
     pub real: Vec<f64>,
-    /// Imaginary amplitudes, currently zero for both built-in baseline models.
+    /// Imaginary amplitudes, currently zero for built-in baseline models.
     pub imag: Vec<f64>,
     /// Derivative of the real amplitude with respect to `s`.
     pub d_real_d_s: Vec<f64>,
@@ -125,6 +144,17 @@ pub struct XraySpeciesMetadata {
     pub atomic_number: u8,
 }
 
+/// Public metadata for one neutral-atom Lobato--Van Dyck electron entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElectronSpeciesMetadata {
+    /// Canonical neutral element symbol such as `Si` or `Au`.
+    pub key: &'static str,
+    /// Atomic number (`1..=103`).
+    pub atomic_number: u8,
+    /// Forward rest-mass scattering amplitude `f_e^(0)(0)` in ångströms.
+    pub forward_amplitude_angstrom: f64,
+}
+
 /// Invalid scattering-model preparation or batch input.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScatteringError {
@@ -132,8 +162,12 @@ pub enum ScatteringError {
     UnknownXraySpecies(String),
     /// Exact neutron element/isotope identity is unavailable.
     UnknownNeutronSpecies(String),
+    /// Exact neutral-atom electron scattering species is unavailable.
+    UnknownElectronSpecies(String),
     /// A constant neutron model was requested for an energy-dependent row.
     EnergyDependentNeutronSpecies(String),
+    /// Relativistic mass factor `gamma` is non-finite or less than `1.0`.
+    InvalidRelativisticGamma,
     /// An `s` value is non-finite, negative, or beyond the X-ray fit range.
     InvalidScatteringVector,
     /// A reflection-major output allocation would overflow.
@@ -149,10 +183,16 @@ impl Display for ScatteringError {
             Self::UnknownNeutronSpecies(key) => {
                 write!(formatter, "unknown neutron scattering species {key:?}")
             }
+            Self::UnknownElectronSpecies(key) => {
+                write!(formatter, "unknown electron scattering species {key:?}")
+            }
             Self::EnergyDependentNeutronSpecies(key) => write!(
                 formatter,
                 "neutron species {key:?} requires an energy-dependent model"
             ),
+            Self::InvalidRelativisticGamma => {
+                formatter.write_str("electron relativistic mass factor gamma must be finite and >= 1")
+            }
             Self::InvalidScatteringVector => formatter.write_str(
                 "scattering vector s must be finite and non-negative, and X-ray s must not exceed 6 inverse angstrom",
             ),
@@ -322,6 +362,109 @@ impl PreparedNeutronScattering {
     }
 }
 
+/// Prepared neutral-atom Lobato--Van Dyck elastic electron species cache.
+#[derive(Clone, Debug)]
+pub struct PreparedElectronScattering {
+    unique_rows: Vec<&'static ElectronTableRow>,
+    site_to_unique: Vec<usize>,
+    relativistic_gamma: f64,
+}
+
+impl PreparedElectronScattering {
+    /// Resolve canonical neutral element symbols (`H`..`Lr`) with rest-mass `gamma = 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScatteringError::UnknownElectronSpecies`] when any requested
+    /// element symbol is absent.
+    pub fn new<I, S>(species: I) -> Result<Self, ScatteringError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let rows = species
+            .into_iter()
+            .map(|key| {
+                let key = key.as_ref();
+                electron_row(key)
+                    .ok_or_else(|| ScatteringError::UnknownElectronSpecies(key.to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (unique_rows, site_to_unique) = unique_rows(rows);
+        Ok(Self {
+            unique_rows,
+            site_to_unique,
+            relativistic_gamma: 1.0,
+        })
+    }
+
+    /// Return a copy scaled by the Lorentz relativistic mass factor `gamma = 1 + eU / (m_e c²)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScatteringError::InvalidRelativisticGamma`] if `gamma` is not finite or `< 1`.
+    pub fn with_relativistic_gamma(mut self, gamma: f64) -> Result<Self, ScatteringError> {
+        if !gamma.is_finite() || gamma < 1.0 {
+            return Err(ScatteringError::InvalidRelativisticGamma);
+        }
+        self.relativistic_gamma = gamma;
+        Ok(self)
+    }
+
+    /// Active relativistic mass factor `gamma` (`1.0` for rest-mass Born amplitudes).
+    #[must_use]
+    pub fn relativistic_gamma(&self) -> f64 {
+        self.relativistic_gamma
+    }
+
+    /// Number of site columns in every evaluated batch.
+    #[must_use]
+    pub fn site_count(&self) -> usize {
+        self.site_to_unique.len()
+    }
+
+    /// Number of distinct table rows evaluated for every reflection.
+    #[must_use]
+    pub fn unique_species_count(&self) -> usize {
+        self.unique_rows.len()
+    }
+
+    /// Evaluate amplitudes `gamma * f_e^(0)(s)` (in Å) and analytical `df_e/ds` for any finite `s >= 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScatteringError`] for negative/non-finite `s` or allocation overflow.
+    pub fn evaluate(&self, s_inverse_angstrom: &[f64]) -> Result<ScatteringBatch, ScatteringError> {
+        if s_inverse_angstrom
+            .iter()
+            .any(|&s| !s.is_finite() || s < 0.0)
+        {
+            return Err(ScatteringError::InvalidScatteringVector);
+        }
+        let output_count = output_count(s_inverse_angstrom.len(), self.site_count())?;
+        let mut result = empty_batch(
+            output_count,
+            s_inverse_angstrom.len(),
+            self.site_count(),
+            ScatteringAmplitudeUnit::Angstroms,
+        )?;
+        let gamma = self.relativistic_gamma;
+        let mut unique_values = vec![(0.0, 0.0); self.unique_species_count()];
+        for (reflection, &s) in s_inverse_angstrom.iter().enumerate() {
+            for (index, row) in self.unique_rows.iter().enumerate() {
+                let (val, deriv) = electron_value_and_derivative(row, s);
+                unique_values[index] = (gamma * val, gamma * deriv);
+            }
+            let start = reflection * self.site_count();
+            for (site, &unique) in self.site_to_unique.iter().enumerate() {
+                (result.real[start + site], result.d_real_d_s[start + site]) =
+                    unique_values[unique];
+            }
+        }
+        Ok(result)
+    }
+}
+
 /// Return metadata for one exact neutron key.
 #[must_use]
 pub fn neutron_species_metadata(key: &str) -> Option<NeutronSpeciesMetadata> {
@@ -345,6 +488,16 @@ pub fn xray_species_metadata(key: &str) -> Option<XraySpeciesMetadata> {
     })
 }
 
+/// Return metadata for one exact neutral-atom electron key.
+#[must_use]
+pub fn electron_species_metadata(key: &str) -> Option<ElectronSpeciesMetadata> {
+    electron_row(key).map(|row| ElectronSpeciesMetadata {
+        key: row.key,
+        atomic_number: row.atomic_number,
+        forward_amplitude_angstrom: 2.0 * row.a.iter().sum::<f64>(),
+    })
+}
+
 fn xray_row(key: &str) -> Option<&'static XrayTableRow> {
     XRAY_ROWS
         .binary_search_by_key(&key, |row| row.key)
@@ -357,6 +510,13 @@ fn neutron_row(key: &str) -> Option<&'static NeutronTableRow> {
         .binary_search_by_key(&key, |row| row.key)
         .ok()
         .map(|index| &NEUTRON_ROWS[index])
+}
+
+fn electron_row(key: &str) -> Option<&'static ElectronTableRow> {
+    ELECTRON_ROWS
+        .binary_search_by_key(&key, |row| row.key)
+        .ok()
+        .map(|index| &ELECTRON_ROWS[index])
 }
 
 fn unique_rows<T>(rows: Vec<&'static T>) -> (Vec<&'static T>, Vec<usize>) {
@@ -385,6 +545,21 @@ fn xray_value_and_derivative(row: &XrayTableRow, s: f64) -> (f64, f64) {
         weighted += row.b[index] * gaussian;
     }
     (value, -2.0 * s * weighted)
+}
+
+fn electron_value_and_derivative(row: &ElectronTableRow, s: f64) -> (f64, f64) {
+    // Lobato & Van Dyck (2014) parameterize in spatial frequency g = 1/d = 2s, so g² = 4s².
+    let g_squared = 4.0 * s * s;
+    let mut value = 0.0;
+    let mut weighted = 0.0;
+    for index in 0..5 {
+        let u = row.b[index] * g_squared;
+        let inv = 1.0 / (1.0 + u);
+        let inv2 = inv * inv;
+        value += row.a[index] * (2.0 + u) * inv2;
+        weighted += row.a[index] * row.b[index] * (3.0 + u) * inv2 * inv;
+    }
+    (value, -8.0 * s * weighted)
 }
 
 fn output_count(reflection_count: usize, site_count: usize) -> Result<usize, ScatteringError> {
@@ -469,13 +644,31 @@ mod tests {
         value
     }
 
+    fn electron_table_fingerprint() -> u64 {
+        let mut value = FNV_OFFSET;
+        for row in ELECTRON_ROWS {
+            value = fnv_update(value, row.key.as_bytes());
+            value = fnv_update(value, &[0, row.atomic_number]);
+            for number in row.a.into_iter().chain(row.b) {
+                value = fnv_update(value, &number.to_le_bytes());
+            }
+        }
+        value
+    }
+
     #[test]
     fn generated_tables_have_stable_fingerprints_and_sorted_keys() {
         assert_eq!(XRAY_ROWS.len(), XRAY_TABLE_PROVENANCE.row_count);
         assert_eq!(NEUTRON_ROWS.len(), NEUTRON_TABLE_PROVENANCE.row_count);
+        assert_eq!(ELECTRON_ROWS.len(), ELECTRON_TABLE_PROVENANCE.row_count);
         assert!(XRAY_ROWS.windows(2).all(|rows| rows[0].key < rows[1].key));
         assert!(
             NEUTRON_ROWS
+                .windows(2)
+                .all(|rows| rows[0].key < rows[1].key)
+        );
+        assert!(
+            ELECTRON_ROWS
                 .windows(2)
                 .all(|rows| rows[0].key < rows[1].key)
         );
@@ -483,6 +676,10 @@ mod tests {
         assert_eq!(
             neutron_table_fingerprint(),
             NEUTRON_TABLE_PROVENANCE.table_fnv64
+        );
+        assert_eq!(
+            electron_table_fingerprint(),
+            ELECTRON_TABLE_PROVENANCE.table_fnv64
         );
     }
 
@@ -538,5 +735,56 @@ mod tests {
             PreparedNeutronScattering::new(["H-999"]).unwrap_err(),
             ScatteringError::UnknownNeutronSpecies("H-999".to_owned())
         );
+    }
+
+    #[test]
+    fn electron_lobato_values_derivatives_asymptotics_and_gamma_scaling() {
+        let prepared = PreparedElectronScattering::new(["H", "Si", "Si", "Au"]).unwrap();
+        assert_eq!(prepared.site_count(), 4);
+        assert_eq!(prepared.unique_species_count(), 3);
+        let s_grid = [0.0, 0.35, 2.5, 12.0];
+        let batch = prepared.evaluate(&s_grid).unwrap();
+        assert_eq!(batch.unit, ScatteringAmplitudeUnit::Angstroms);
+        // Hydrogen forward amplitude matches Bohr radius a₀ ≈ 0.529177 Å.
+        assert!((batch.real[0] - 0.529_177_21).abs() < 1.0e-7);
+        assert_eq!(batch.d_real_d_s[0].abs().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(batch.real[1].to_bits(), batch.real[2].to_bits());
+        // Centered finite-difference check on df_e / ds for Si at s = 0.35 Å⁻¹.
+        let step = 1.0e-6;
+        let plus = prepared.evaluate(&[0.35 + step]).unwrap();
+        let minus = prepared.evaluate(&[0.35 - step]).unwrap();
+        let fd = (plus.real[1] - minus.real[1]) / (2.0 * step);
+        assert!((batch.d_real_d_s[5] - fd).abs() < 1.0e-9);
+        // Large-s Rutherford / Mott-Bethe asymptote: f_e^(0)(s) ~ Z / (8π² a₀ s²), unrestricted above 6 Å⁻¹.
+        let a0 = 0.529_177_210_544;
+        let s_high = 150.0;
+        let high = prepared.evaluate(&[s_high]).unwrap();
+        for (col, z) in [(0, 1.0), (1, 14.0), (3, 79.0)] {
+            let expected = z / (8.0 * std::f64::consts::PI.powi(2) * a0 * s_high * s_high);
+            assert!(
+                (high.real[col] - expected).abs() < 2.0e-3 * expected,
+                "col {col}: got {}, expected {expected}",
+                high.real[col]
+            );
+        }
+        // Relativistic mass factor scales both values and derivatives identically.
+        let gamma = 1.391_390_24;
+        let rel = prepared
+            .clone()
+            .with_relativistic_gamma(gamma)
+            .unwrap()
+            .evaluate(&[0.35])
+            .unwrap();
+        assert!((rel.real[1] - gamma * batch.real[5]).abs() < 1.0e-14);
+        assert!((rel.d_real_d_s[1] - gamma * batch.d_real_d_s[5]).abs() < 1.0e-14);
+        assert_eq!(
+            PreparedElectronScattering::new(["Fe3+"]).unwrap_err(),
+            ScatteringError::UnknownElectronSpecies("Fe3+".to_owned())
+        );
+        assert_eq!(
+            prepared.with_relativistic_gamma(0.95).unwrap_err(),
+            ScatteringError::InvalidRelativisticGamma
+        );
+        assert_eq!(electron_species_metadata("Si").unwrap().atomic_number, 14);
     }
 }
