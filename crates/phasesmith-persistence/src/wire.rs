@@ -137,6 +137,7 @@ enum WireRadiation {
 enum WireProbe {
     Xray,
     Neutron,
+    Electron,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -651,6 +652,7 @@ fn encode_probe(probe: RadiationProbe) -> WireProbe {
     match probe {
         RadiationProbe::Xray => WireProbe::Xray,
         RadiationProbe::Neutron => WireProbe::Neutron,
+        RadiationProbe::Electron => WireProbe::Electron,
     }
 }
 
@@ -998,6 +1000,7 @@ fn decode_probe(probe: WireProbe) -> RadiationProbe {
     match probe {
         WireProbe::Xray => RadiationProbe::Xray,
         WireProbe::Neutron => RadiationProbe::Neutron,
+        WireProbe::Electron => RadiationProbe::Electron,
     }
 }
 

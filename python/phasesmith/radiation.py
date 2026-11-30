@@ -16,6 +16,7 @@ class RadiationProbe(StrEnum):
 
     X_RAY = "x-ray"
     NEUTRON = "neutron"
+    ELECTRON = "electron"
 
 
 @dataclass(frozen=True, slots=True)

@@ -122,6 +122,7 @@ impl ProjectSummaryReport {
                     probe: match histogram.experiment.radiation.probe() {
                         RadiationProbe::Xray => "xray",
                         RadiationProbe::Neutron => "neutron",
+                        RadiationProbe::Electron => "electron",
                     }
                     .to_owned(),
                     phase_ids: histogram

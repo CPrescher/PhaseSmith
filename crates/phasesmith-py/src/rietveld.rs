@@ -768,7 +768,12 @@ impl NativeRietveldRequest {
         let probe = match probe {
             "xray" => RadiationProbe::Xray,
             "neutron" => RadiationProbe::Neutron,
-            _ => return Err(PyValueError::new_err("probe must be 'xray' or 'neutron'")),
+            "electron" => RadiationProbe::Electron,
+            _ => {
+                return Err(PyValueError::new_err(
+                    "probe must be 'xray', 'neutron', or 'electron'",
+                ));
+            }
         };
         let phase_ids = self
             .input

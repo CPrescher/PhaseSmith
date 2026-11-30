@@ -451,6 +451,7 @@ fn histogram(id_value: &str, probe: RadiationProbe, phase_ids: &[&str]) -> Histo
     let wavelength = match probe {
         RadiationProbe::Xray => 1.5406,
         RadiationProbe::Neutron => 1.8,
+        RadiationProbe::Electron => 0.025_079,
     };
     let experiment = ExperimentRecord::new(
         ConstantWavelengthInstrument {

@@ -70,7 +70,11 @@ def _freeze(array: NDArray[np.generic]) -> None:
 
 
 def _check_probe(phase: RietveldPhase, experiment: ConstantWavelengthExperiment) -> None:
-    expected = "xray" if experiment.radiation.probe is RadiationProbe.X_RAY else "neutron"
+    expected = {
+        RadiationProbe.X_RAY: "xray",
+        RadiationProbe.NEUTRON: "neutron",
+        RadiationProbe.ELECTRON: "electron",
+    }[experiment.radiation.probe]
     if phase.scattering.descriptor.probe != expected:
         raise ValueError(
             f"{phase.scattering.descriptor.probe} scattering is incompatible with "
@@ -83,8 +87,10 @@ def _check_probe(phase: RietveldPhase, experiment: ConstantWavelengthExperiment)
             "constant-wavelength experiment"
         )
     if isinstance(correction, ConstantWavelengthNeutronLorentz):
-        if experiment.radiation.probe is not RadiationProbe.NEUTRON:
-            raise ValueError("constant-wavelength neutron Lorentz correction requires neutrons")
+        if experiment.radiation.probe not in (RadiationProbe.NEUTRON, RadiationProbe.ELECTRON):
+            raise ValueError(
+                "constant-wavelength Lorentz correction requires neutron or electron radiation"
+            )
         if correction.wavelength_angstrom != experiment.radiation.wavelength_angstrom:
             raise ValueError("correction and experiment wavelengths must match exactly")
     if isinstance(correction, (BraggBrentanoUnpolarizedLp, BraggBrentanoPolarizedLp)):

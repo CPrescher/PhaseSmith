@@ -195,6 +195,7 @@ fn build_histogram(
             },
             20,
         ),
+        RadiationProbe::Electron => return Err("PbSO4 example only uses X-ray and neutron".into()),
     };
     let imported = read_powder_file(
         directory.join(filename),
@@ -439,6 +440,7 @@ fn phase_definition(
         scattering_model: match probe {
             RadiationProbe::Xray => BuiltInScatteringModel::XrayNonResonant,
             RadiationProbe::Neutron => BuiltInScatteringModel::NeutronNuclear,
+            RadiationProbe::Electron => BuiltInScatteringModel::ElectronElastic,
         },
         correction_model,
     };
@@ -448,6 +450,7 @@ fn phase_definition(
 
 fn scattering_key(site: &CifAtomSite, probe: RadiationProbe) -> String {
     match probe {
+        RadiationProbe::Electron => site.element_symbol.clone(),
         RadiationProbe::Neutron => site.isotope.map_or_else(
             || site.element_symbol.clone(),
             |isotope| format!("{}-{isotope}", site.element_symbol),

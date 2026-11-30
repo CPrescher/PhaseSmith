@@ -550,16 +550,19 @@ fn xray_value_and_derivative(row: &XrayTableRow, s: f64) -> (f64, f64) {
 fn electron_value_and_derivative(row: &ElectronTableRow, s: f64) -> (f64, f64) {
     // Lobato & Van Dyck (2014) parameterize in spatial frequency g = 1/d = 2s, so g² = 4s².
     let g_squared = 4.0 * s * s;
+    if !g_squared.is_finite() {
+        return (0.0, 0.0);
+    }
     let mut value = 0.0;
     let mut weighted = 0.0;
     for index in 0..5 {
         let u = row.b[index] * g_squared;
         let inv = 1.0 / (1.0 + u);
         let inv2 = inv * inv;
-        value += row.a[index] * (2.0 + u) * inv2;
-        weighted += row.a[index] * row.b[index] * (3.0 + u) * inv2 * inv;
+        value += row.a[index] * inv * (1.0 + inv);
+        weighted += row.a[index] * row.b[index] * inv2 * (1.0 + 2.0 * inv);
     }
-    (value, -8.0 * s * weighted)
+    (value, -8.0 * (s * weighted))
 }
 
 fn output_count(reflection_count: usize, site_count: usize) -> Result<usize, ScatteringError> {
@@ -782,9 +785,12 @@ mod tests {
             ScatteringError::UnknownElectronSpecies("Fe3+".to_owned())
         );
         assert_eq!(
-            prepared.with_relativistic_gamma(0.95).unwrap_err(),
+            prepared.clone().with_relativistic_gamma(0.95).unwrap_err(),
             ScatteringError::InvalidRelativisticGamma
         );
         assert_eq!(electron_species_metadata("Si").unwrap().atomic_number, 14);
+        let huge = prepared.evaluate(&[1.0e160]).unwrap();
+        assert_eq!(huge.real, vec![0.0; 4]);
+        assert_eq!(huge.d_real_d_s, vec![0.0; 4]);
     }
 }

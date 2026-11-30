@@ -175,26 +175,28 @@ fn reduce_hermitian_to_real_tridiagonal(
         }
         let x0 = h[(k + 1) * n + k];
         let full_scale = tail_scale.max(x0.norm());
+        let inv_scale = 1.0 / full_scale;
         let mut sum_sq = 0.0;
         for j in 0..m {
-            let scaled = h[(k + 1 + j) * n + k].scale(1.0 / full_scale);
+            let scaled = h[(k + 1 + j) * n + k].scale(inv_scale);
             sum_sq += scaled.norm_sqr();
         }
-        let sigma = full_scale * sum_sq.sqrt();
-        let abs_x0 = x0.norm();
-        let phase = if abs_x0 > 0.0 {
-            x0.scale(1.0 / abs_x0)
+        let sigma_s = sum_sq.sqrt();
+        let x0_s = x0.scale(inv_scale);
+        let abs_x0_s = x0_s.norm();
+        let phase = if abs_x0_s > 0.0 {
+            x0_s.scale(1.0 / abs_x0_s)
         } else {
             C64::new(1.0, 0.0)
         };
-        let subdiag = phase.scale(-sigma);
-        let u0 = x0 + phase.scale(sigma);
-        let u0_inv = u0.conj().scale(1.0 / u0.norm_sqr());
+        let subdiag = phase.scale(-full_scale * sigma_s);
+        let u0_s = x0_s + phase.scale(sigma_s);
+        let u0_s_inv = u0_s.conj().scale(1.0 / u0_s.norm_sqr());
 
         v[0] = C64::new(1.0, 0.0);
         let mut v_norm_sqr = 1.0;
         for (j, slot) in v.iter_mut().enumerate().take(m).skip(1) {
-            let vj = h[(k + 1 + j) * n + k] * u0_inv;
+            let vj = h[(k + 1 + j) * n + k].scale(inv_scale) * u0_s_inv;
             *slot = vj;
             v_norm_sqr += vj.norm_sqr();
         }
@@ -417,5 +419,30 @@ mod tests {
             }
         }
         assert_hermitian_decomposition(nu, &mat);
+
+        // Extreme underflow/overflow scaling guard (1e-160 and 1e155).
+        for &scale in &[1.0e-160_f64, 1.0e155_f64] {
+            let base = [
+                C64::new(2.0, 0.0),
+                C64::new(1.0, -0.5),
+                C64::new(-0.7, 0.3),
+                C64::new(1.0, 0.5),
+                C64::new(-1.0, 0.0),
+                C64::new(0.4, -0.8),
+                C64::new(-0.7, -0.3),
+                C64::new(0.4, 0.8),
+                C64::new(0.5, 0.0),
+            ];
+            let scaled: Vec<C64> = base.iter().map(|c| c.scale(scale)).collect();
+            let eig = hermitian_eigen(3, &scaled).unwrap();
+            let unscaled = hermitian_eigen(3, &base).unwrap();
+            for (got, want) in eig.eigenvalues.iter().zip(&unscaled.eigenvalues) {
+                assert!(
+                    ((got / scale) - want).abs() < 1.0e-12,
+                    "scale={scale}: got {got}, want {}",
+                    want * scale
+                );
+            }
+        }
     }
 }

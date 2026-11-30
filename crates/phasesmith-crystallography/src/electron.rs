@@ -164,6 +164,12 @@ impl ElectronBeam {
         let radicand = voltage_kv * (2.0 * ELECTRON_REST_MASS_KEV + voltage_kv);
         let wavelength_angstrom = PLANCK_C_KEV_ANGSTROM / radicand.sqrt();
         let relativistic_gamma = 1.0 + voltage_kv / ELECTRON_REST_MASS_KEV;
+        if !wavelength_angstrom.is_finite()
+            || wavelength_angstrom <= 0.0
+            || !relativistic_gamma.is_finite()
+        {
+            return Err(ElectronError::InvalidAcceleratingVoltage);
+        }
         Ok(Self {
             voltage_kv,
             wavelength_angstrom,
@@ -182,11 +188,11 @@ impl ElectronBeam {
         }
         let pc_kev = PLANCK_C_KEV_ANGSTROM / wavelength_angstrom;
         let total_kev = ELECTRON_REST_MASS_KEV.hypot(pc_kev);
-        let voltage_kv = total_kev - ELECTRON_REST_MASS_KEV;
+        let voltage_kv = pc_kev * (pc_kev / (total_kev + ELECTRON_REST_MASS_KEV));
         if !voltage_kv.is_finite() || voltage_kv <= 0.0 {
             return Err(ElectronError::InvalidWavelength);
         }
-        let relativistic_gamma = total_kev / ELECTRON_REST_MASS_KEV;
+        let relativistic_gamma = 1.0 + voltage_kv / ELECTRON_REST_MASS_KEV;
         Ok(Self {
             voltage_kv,
             wavelength_angstrom,
@@ -355,11 +361,29 @@ pub fn blackman_two_beam_factor(a: f64) -> Result<(f64, f64), ElectronError> {
     if !a.is_finite() || a < 0.0 {
         return Err(ElectronError::InvalidBlackmanArgument);
     }
-    if a <= 1.0e-5 {
+    if a <= 3.5 {
         let a2 = a * a;
-        let value = 1.0 - a2 / 3.0 + (a2 * a2) / 20.0;
-        let deriv = -(2.0 / 3.0) * a + 0.2 * a * a2;
+        let mut value = 1.0;
+        let mut deriv = 0.0;
+        let mut term = 1.0;
+        for m in 1..=24_u32 {
+            let mf = f64::from(m);
+            let denom = f64::from(2 * m + 1);
+            let prev_term = term;
+            term *= -a2 / (mf * mf);
+            let c_m = term / denom;
+            let d_m = -prev_term * a * (2.0 * mf) / (mf * mf * denom);
+            value += c_m;
+            deriv += d_m;
+            if c_m.abs() <= f64::EPSILON * value.abs() && d_m.abs() <= f64::EPSILON * deriv.abs() {
+                break;
+            }
+        }
         return Ok((value, deriv));
+    }
+    if a > 1.0e8 {
+        let inv_a = 1.0 / a;
+        return Ok((0.5 * inv_a, -0.5 * inv_a * inv_a));
     }
     let integral = integral_j0_2x(a);
     let value = integral / a;
@@ -467,7 +491,8 @@ pub enum SaedMode {
     KinematicalThinFoil,
     /// Coupled many-beam Hermitian Bloch-wave dynamical diffraction.
     DynamicalBlochWave {
-        /// Maximum number of beams (`>= 2`, including `000`) coupled in the Bloch matrix.
+        /// Target maximum number of beams (`>= 2`, including `000`) coupled in the Bloch matrix;
+        /// may extend by up to 12 degenerate beams to keep symmetry-equivalent `(s_g, |g|)` shells intact.
         max_beams: usize,
     },
 }
@@ -540,7 +565,6 @@ pub struct PreparedElectronCrystal {
     u_star: Vec<Option<[f64; 6]>>,
     scattering: PreparedElectronScattering,
     centering_translations: Vec<[f64; 3]>,
-    f0_forward_sum: f64,
     sf_cache: HashMap<[i32; 3], C64>,
 }
 
@@ -575,7 +599,6 @@ pub struct PreparedSaedOrientation {
     k_normal_inv_angstrom: f64,
     mode: SaedMode,
     candidates: Vec<CandidateBeam>,
-    max_f_rest_sq: f64,
     coupled_count: usize,
     eigen: Option<HermitianEigen>,
 }
@@ -628,13 +651,6 @@ impl PreparedElectronCrystal {
             return Err(ElectronError::InvalidSiteData);
         }
         let scattering = PreparedElectronScattering::new(sites.species.iter().copied())?;
-        let f0_batch = scattering.evaluate(&[0.0])?;
-        let f0_forward_sum = f0_batch
-            .real
-            .iter()
-            .zip(sites.occupancy)
-            .map(|(f, occ)| f * occ)
-            .sum::<f64>();
         let u_star = sites
             .u_star
             .map_or_else(|| vec![None; count], <[Option<[f64; 6]>]>::to_vec);
@@ -657,7 +673,6 @@ impl PreparedElectronCrystal {
             u_star,
             scattering,
             centering_translations,
-            f0_forward_sum,
             sf_cache: HashMap::new(),
         })
     }
@@ -815,7 +830,7 @@ impl PreparedElectronCrystal {
                 if im.abs() <= tol {
                     im = 0.0;
                 }
-                if re * re + im * im <= 1.0e-12 * amp_scale * amp_scale {
+                if re * re + im * im <= tol * tol {
                     re = 0.0;
                     im = 0.0;
                 }
@@ -826,10 +841,7 @@ impl PreparedElectronCrystal {
     }
 
     fn lookup_rest_structure_factor(&self, hkl: [i32; 3]) -> C64 {
-        if hkl == [0, 0, 0] {
-            return C64::new(self.f0_forward_sum, 0.0);
-        }
-        if !self.is_centering_allowed(hkl) {
+        if hkl == [0, 0, 0] || !self.is_centering_allowed(hkl) {
             return C64::default();
         }
         let (canonical, negated) = canonical_halfspace_hkl(hkl);
@@ -843,17 +855,31 @@ impl PreparedElectronCrystal {
         k_hat: [f64; 3],
         n_hat: [f64; 3],
         k_normal: f64,
-    ) -> Vec<RawCandidateBeam> {
+    ) -> Result<Vec<RawCandidateBeam>, ElectronError> {
         let k_mag = geometry.beam.wavevector_inv_angstrom();
         let k_vec = [k_hat[0] * k_mag, k_hat[1] * k_mag, k_hat[2] * k_mag];
         let lab_recip = mat_mul_3(geometry.orientation_matrix, self.geometry.reciprocal_basis);
         let direct = self.geometry.direct_basis;
-        #[allow(clippy::cast_possible_truncation)]
-        let max_indices: [i32; 3] = std::array::from_fn(|col| {
+        let mut max_indices = [0_i32; 3];
+        let mut grid_volume = 1_u64;
+        for (col, slot) in max_indices.iter_mut().enumerate() {
             let axis_len =
                 (direct[0][col].powi(2) + direct[1][col].powi(2) + direct[2][col].powi(2)).sqrt();
-            (geometry.g_max_inv_angstrom * axis_len + 1.0e-9).floor() as i32
-        });
+            let bound_f = (geometry.g_max_inv_angstrom * axis_len + 1.0e-9).floor();
+            if !bound_f.is_finite() || bound_f < 0.0 || bound_f > 32_767.0 {
+                return Err(ElectronError::InvalidCutoff);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let bound = bound_f as i32;
+            let span = 2 * u64::try_from(bound).unwrap_or(0) + 1;
+            grid_volume = grid_volume
+                .checked_mul(span)
+                .ok_or(ElectronError::InvalidCutoff)?;
+            if grid_volume > 10_000_000 {
+                return Err(ElectronError::InvalidCutoff);
+            }
+            *slot = bound;
+        }
         let g_max_sq = (geometry.g_max_inv_angstrom + 1.0e-10).powi(2);
         let exact_bragg_only = geometry.s_max_inv_angstrom == 0.0;
 
@@ -927,7 +953,7 @@ impl PreparedElectronCrystal {
                 .then_with(|| left_g.cmp(&right_g))
                 .then_with(|| left.hkl.cmp(&right.hkl))
         });
-        raw
+        Ok(raw)
     }
 
     fn assemble_and_solve_bloch(
@@ -1018,11 +1044,10 @@ impl PreparedElectronCrystal {
         }
 
         let k_normal = geometry.beam.wavevector_inv_angstrom() * cos_beta0;
-        let raw_candidates = self.enumerate_candidates(&geometry, k_hat, n_hat, k_normal);
+        let raw_candidates = self.enumerate_candidates(&geometry, k_hat, n_hat, k_normal)?;
         let candidate_hkls: Vec<[i32; 3]> = raw_candidates.iter().map(|c| c.hkl).collect();
         self.ensure_structure_factors(&candidate_hkls)?;
 
-        let mut max_f_rest_sq = 0.0_f64;
         let candidates: Vec<CandidateBeam> = raw_candidates
             .into_iter()
             .map(|raw| {
@@ -1032,9 +1057,6 @@ impl PreparedElectronCrystal {
                 } else {
                     f_rest.norm_sqr()
                 };
-                if raw.hkl != [0, 0, 0] && f_rest_sq > max_f_rest_sq {
-                    max_f_rest_sq = f_rest_sq;
-                }
                 CandidateBeam {
                     hkl: raw.hkl,
                     g_lab: raw.g_lab,
@@ -1055,7 +1077,6 @@ impl PreparedElectronCrystal {
                 k_normal_inv_angstrom: k_normal,
                 mode: geometry.mode,
                 candidates,
-                max_f_rest_sq,
                 coupled_count: 0,
                 eigen: None,
             }),
@@ -1072,7 +1093,6 @@ impl PreparedElectronCrystal {
                     k_normal_inv_angstrom: k_normal,
                     mode: geometry.mode,
                     candidates,
-                    max_f_rest_sq,
                     coupled_count,
                     eigen: Some(eigen),
                 })
@@ -1147,7 +1167,6 @@ impl PreparedSaedOrientation {
         let gamma2 = gamma * gamma;
         let u_prefactor = gamma / (PI * self.cell_volume_angstrom3);
         let k_normal = self.k_normal_inv_angstrom;
-        let kin_forbidden_cutoff = self.max_f_rest_sq * 1.0e-10;
         let n = self.coupled_count;
 
         let phase_scale = PI * thickness_angstrom / k_normal;
@@ -1162,11 +1181,11 @@ impl PreparedSaedOrientation {
         let mut beams = Vec::with_capacity(self.candidates.len());
         for (idx, cand) in self.candidates.iter().enumerate() {
             let f_kin_sq = gamma2 * cand.f_rest_sq;
-            let u_mag = u_prefactor * cand.f_rest_sq.sqrt();
-            let xi_g = if idx == 0 || u_mag <= 1.0e-15 {
+            let u_eff = cand.mii * u_prefactor * cand.f_rest_sq.sqrt();
+            let xi_g = if idx == 0 || u_eff <= 1.0e-15 {
                 f64::INFINITY
             } else {
-                k_normal / u_mag
+                k_normal / u_eff
             };
             let d_angstrom = if idx == 0 {
                 f64::INFINITY
@@ -1179,8 +1198,8 @@ impl PreparedSaedOrientation {
                     acc = acc + eigen.eigenvectors_col_major[j * n + idx] * weight;
                 }
                 (acc, acc.norm_sqr())
-            } else if u_mag > 0.0 && thickness_angstrom > 0.0 {
-                let inv_xi = u_mag / k_normal;
+            } else if u_eff > 0.0 && thickness_angstrom > 0.0 {
+                let inv_xi = u_eff / k_normal;
                 let s_eff = cand.sg.hypot(inv_xi);
                 let arg = PI * thickness_angstrom * s_eff;
                 let sinc = if arg.abs() <= 1.0e-8 {
@@ -1195,7 +1214,7 @@ impl PreparedSaedOrientation {
             };
 
             let is_dynamical_double_diffraction =
-                idx > 0 && cand.f_rest_sq <= kin_forbidden_cutoff && intensity > 1.0e-6;
+                idx > 0 && cand.f_rest_sq == 0.0 && intensity > 1.0e-6;
 
             beams.push(SaedBeamResult {
                 hkl: cand.hkl,
@@ -1219,16 +1238,15 @@ impl PreparedSaedOrientation {
         let gamma2 = gamma * gamma;
         let u_prefactor = gamma / (PI * self.cell_volume_angstrom3);
         let k_normal = self.k_normal_inv_angstrom;
-        let kin_forbidden_cutoff = self.max_f_rest_sq * 1.0e-10;
 
         let mut beams = Vec::with_capacity(self.candidates.len());
         for (idx, cand) in self.candidates.iter().enumerate() {
             let f_kin_sq = gamma2 * cand.f_rest_sq;
-            let u_mag = u_prefactor * cand.f_rest_sq.sqrt();
-            let xi_g = if idx == 0 || u_mag <= 1.0e-15 {
+            let u_eff = cand.mii * u_prefactor * cand.f_rest_sq.sqrt();
+            let xi_g = if idx == 0 || u_eff <= 1.0e-15 {
                 f64::INFINITY
             } else {
-                k_normal / u_mag
+                k_normal / u_eff
             };
             if idx == 0 {
                 beams.push(SaedBeamResult {
@@ -1246,7 +1264,7 @@ impl PreparedSaedOrientation {
                 });
                 continue;
             }
-            if cand.f_rest_sq <= kin_forbidden_cutoff {
+            if cand.f_rest_sq == 0.0 {
                 continue;
             }
             let arg = PI * thickness_angstrom * cand.sg;
@@ -1255,12 +1273,10 @@ impl PreparedSaedOrientation {
             } else {
                 arg.sin() / arg
             };
-            let scale = if thickness_angstrom > 0.0 {
-                PI * thickness_angstrom / k_normal
-            } else {
-                PI / k_normal
-            };
-            let psi = cand.f_rest.scale(scale * u_prefactor * sinc);
+            let scale = PI * thickness_angstrom * cand.mii / k_normal;
+            let (sin_arg, cos_arg) = arg.sin_cos();
+            let phase_factor = C64::new(-sin_arg, cos_arg); // i * exp(i * arg)
+            let psi = phase_factor * cand.f_rest.conj().scale(scale * u_prefactor * sinc);
             beams.push(SaedBeamResult {
                 hkl: cand.hkl,
                 g_lab_inv_angstrom: cand.g_lab,
@@ -1553,5 +1569,24 @@ mod tests {
         .unwrap();
         let sg = SpaceGroup::new(vec![SymmetryOperation::identity(), f_op]).unwrap();
         assert_eq!(centering_translations_from_space_group(&sg).len(), 1);
+
+        // Zero-thickness kinematical continuity + small-A Blackman derivative precision + high-g FCC absence guard.
+        let kin_zero = si.calculate_saed(geom_kin, 0.0).unwrap();
+        assert!(kin_zero.beams.iter().skip(1).all(|b| b.intensity == 0.0));
+        let a_tiny = 2.0e-5_f64;
+        let (c_small, dc_small) = blackman_two_beam_factor(a_tiny).unwrap();
+        let exact_dc = -(2.0 / 3.0) * a_tiny + 0.2 * a_tiny.powi(3);
+        assert!((c_small - (1.0 - a_tiny * a_tiny / 3.0)).abs() < 1.0e-15);
+        assert!((dc_small - exact_dc).abs() <= 1.0e-15 * exact_dc.abs());
+        assert!(
+            si.calculate_saed(
+                SaedGeometry {
+                    g_max_inv_angstrom: 500.0,
+                    ..geom_dyn
+                },
+                100.0
+            )
+            .is_err()
+        );
     }
 }

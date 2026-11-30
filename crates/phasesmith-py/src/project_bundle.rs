@@ -44,7 +44,8 @@ impl NativeProjectBundle {
         let probe = match probe {
             "x-ray" => RadiationProbe::Xray,
             "neutron" => RadiationProbe::Neutron,
-            _ => return Err(error("probe must be x-ray or neutron")),
+            "electron" => RadiationProbe::Electron,
+            _ => return Err(error("probe must be x-ray, neutron, or electron")),
         };
         let histogram_id = RecordId::new(histogram_id).map_err(error)?;
         let experiment = ExperimentRecord::new(

@@ -173,7 +173,11 @@ def _pattern(record: dict[str, Any], arrays: dict[str, NDArray[np.generic]]) -> 
 def _experiment(record: dict[str, Any]) -> ConstantWavelengthExperiment:
     instrument = ConstantWavelengthInstrument(**record["instrument"])
     radiation_record = record["radiation"]
-    probe = RadiationProbe.X_RAY if radiation_record["probe"] == "xray" else RadiationProbe.NEUTRON
+    probe = {
+        "xray": RadiationProbe.X_RAY,
+        "neutron": RadiationProbe.NEUTRON,
+        "electron": RadiationProbe.ELECTRON,
+    }[radiation_record["probe"]]
     radiation = MonochromaticRadiation(probe, float(radiation_record["wavelength_angstrom"]))
     correction = record["position_correction"]
     bragg = correction["bragg_brentano_mm"]

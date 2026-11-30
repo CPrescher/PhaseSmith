@@ -193,11 +193,11 @@ class RietveldProject:
                     )
                 if destination.exists() and not overwrite:
                     raise FileExistsError(f"persistence directory already exists: {destination}")
-                probe = (
-                    "xray"
-                    if self.input.experiment.radiation.probe is RadiationProbe.X_RAY
-                    else "neutron"
-                )
+                probe = {
+                    RadiationProbe.X_RAY: "xray",
+                    RadiationProbe.NEUTRON: "neutron",
+                    RadiationProbe.ELECTRON: "electron",
+                }[self.input.experiment.radiation.probe]
                 try:
                     saved = request.save_project(
                         str(destination),

@@ -89,13 +89,15 @@ impl Display for RecordId {
     }
 }
 
-/// X-ray or neutron radiation selection.
+/// X-ray, neutron, or electron radiation selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadiationProbe {
     /// Electromagnetic X-ray radiation.
     Xray,
     /// Constant-wavelength nuclear-neutron radiation.
     Neutron,
+    /// Relativistic elastic-electron radiation.
+    Electron,
 }
 
 /// Validated fixed radiation components in input order.

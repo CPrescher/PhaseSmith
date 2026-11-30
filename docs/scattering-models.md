@@ -158,12 +158,13 @@ dynamical crystallite-thickness corrections (`blackman_two_beam_factor`).
 
 ## Deterministic generation
 
-`tools/generate_scattering_tables.py` accepts two local upstream checkouts. It
-verifies both commit IDs and source checksums, parses only the named source
-records, normalizes stable keys, rejects duplicates or malformed numbers, and
-writes deterministic Rust tables. Generated files carry their origin and must
-not be edited by hand. Regeneration is an explicit maintainer action; normal
-builds and tests need neither upstream project nor network access.
+`tools/generate_scattering_tables.py` accepts three local upstream checkouts
+(`--xraydb`, `--periodictable`, and `--diffbloch`). It verifies commit IDs and
+source checksums, parses only the named source records, normalizes stable keys,
+rejects duplicates or malformed numbers, and writes deterministic Rust tables.
+Generated files carry their origin and must not be edited by hand. Regeneration
+is an explicit maintainer action; normal builds and tests need neither upstream
+project nor network access.
 
 Tests independently parse compact authored coefficient cases and compare the
 Rust equation and derivative against NumPy. Table-integrity tests check row
@@ -193,7 +194,8 @@ never invoked once per atom or reflection by library orchestration.
 The source/license decision, checksum-verifying generator, generated native
 tables, Rust prepared kernels, PyO3 boundary, typed Python providers, compact
 independent NumPy reference, and focused tests are implemented. The generated
-tables contain 211 exact X-ray states and 367 neutron natural/isotope records.
+tables contain 211 exact X-ray states, 367 neutron natural/isotope records, and
+103 neutral-atom Lobato–Van Dyck electron rows (`H`..`Lr`).
 Tests cover table fingerprints, exact ionic/isotope resolution, missing and
 energy-dependent identities, fit limits, independently authored coefficient
 comparisons, centered finite differences, immutable arrays, structure identity
