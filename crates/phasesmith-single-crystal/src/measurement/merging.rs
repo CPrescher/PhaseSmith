@@ -131,6 +131,146 @@ pub struct MergingBin {
     pub multiples: usize,
     /// Mean over unique reflections of their mean I/σ.
     pub mean_i_over_sigma: Option<f64>,
+    /// Observations in this bin with negative intensity (`I < 0`).
+    pub negative: usize,
+    /// Smallest `I/σ` among observations in this bin (may overflow to `±∞` on
+    /// finite extreme inputs), or `None` when empty.
+    pub min_i_over_sigma: Option<f64>,
+}
+
+/// Residual-location and sign-imbalance diagnostics of Henn, Macchi, Kuļikovs
+/// & Rekis (*J. Appl. Cryst.* 2026, **59**, 2060–2073, Eqs. 1–7).
+///
+/// Tracks whether weighted residuals `ζ_i = (I_obs,i − I_calc,i) / σ(I_obs,i)`
+/// (or `I_obs,i / σ(I_obs,i)` for null/systematically absent reflections) are
+/// symmetrically centred at zero or systematically displaced across the dataset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ResidualBias {
+    /// Number of observations (`N_obs`).
+    pub count: usize,
+    /// Count of strictly positive residuals (`#ζ_+`, `ζ > 0`).
+    pub positive: usize,
+    /// Count of strictly negative residuals (`#ζ_-`, `ζ < 0`).
+    pub negative: usize,
+    /// Mean weighted residual `⟨ζ⟩ = (1 / N_obs) Σ ζ_i` (Eq. 1).
+    pub mean_zeta: f64,
+    /// Standard error `σ(⟨ζ⟩) = √(var(ζ) / N_obs)` using unbiased sample
+    /// variance (Eqs. 3–4); `None` when `count < 2`.
+    pub mean_zeta_sigma: Option<f64>,
+    /// Standardized mean shift `⟨ζ⟩ / σ(⟨ζ⟩)` (Eq. 2); `None` when
+    /// `count < 2` or the sample variance is zero.
+    pub zeta_significance: Option<f64>,
+    /// Sign-imbalance fraction `η = (#ζ_+ − #ζ_-) / N_obs` (Eq. 5).
+    pub eta: f64,
+    /// Sign-imbalance significance `Δ_# / σ_# = (#ζ_+ − #ζ_-) / √N_obs` (Eq. 6).
+    /// Follows Eq. 6 as written; exact zero residuals keep `N_obs` in the
+    /// denominator, slightly understating significance when zeros occur.
+    pub eta_significance: f64,
+}
+
+/// Compute [`ResidualBias`] directly from weighted residuals `ζ_i`.
+///
+/// # Errors
+/// Returns an error if `zeta` is empty or contains any nonfinite value.
+pub fn residual_bias(zeta: &[f64]) -> Result<ResidualBias> {
+    if zeta.is_empty() || zeta.iter().any(|z| !z.is_finite()) {
+        return Err(invalid("weighted residuals must be nonempty and finite"));
+    }
+    let count = zeta.len();
+    let n = count as f64;
+    let mut positive = 0_usize;
+    let mut negative = 0_usize;
+    let mut sum = 0.0;
+    for &z in zeta {
+        if z > 0.0 {
+            positive += 1;
+        } else if z < 0.0 {
+            negative += 1;
+        }
+        sum += z;
+    }
+    let mean_zeta = sum / n;
+    if !mean_zeta.is_finite() {
+        return Err(invalid("weighted residual mean overflow"));
+    }
+    let mean_zeta_sigma = if count >= 2 {
+        let ss: f64 = zeta.iter().map(|&z| (z - mean_zeta).powi(2)).sum();
+        let se = (ss / (n * (count - 1) as f64)).sqrt();
+        if !se.is_finite() {
+            return Err(invalid("weighted residual variance overflow"));
+        }
+        Some(se)
+    } else {
+        None
+    };
+    let zeta_significance = mean_zeta_sigma
+        .and_then(|se| (se > 0.0).then(|| mean_zeta / se))
+        .filter(|v| v.is_finite());
+    let diff = positive as f64 - negative as f64;
+    Ok(ResidualBias {
+        count,
+        positive,
+        negative,
+        mean_zeta,
+        mean_zeta_sigma,
+        zeta_significance,
+        eta: diff / n,
+        eta_significance: diff / n.sqrt(),
+    })
+}
+
+/// Compute [`ResidualBias`] from signed observations and matching `I_calc`
+/// values (`ζ_i = (I_obs,i − I_calc,i) / σ_i`).
+///
+/// # Errors
+/// Returns an error if `observations` is empty, lengths differ, any intensity
+/// or `calculated` entry is nonfinite, or any `σ ≤ 0` or nonfinite.
+pub fn intensity_residual_bias(
+    observations: &[Observation],
+    calculated: &[f64],
+) -> Result<ResidualBias> {
+    if observations.is_empty() || observations.len() != calculated.len() {
+        return Err(invalid(
+            "observations and calculated intensities must be nonempty and of equal length",
+        ));
+    }
+    let mut zeta = Vec::with_capacity(observations.len());
+    for (o, &calc) in observations.iter().zip(calculated) {
+        if !o.intensity.is_finite() || !calc.is_finite() || !o.sigma.is_finite() || o.sigma <= 0.0 {
+            return Err(invalid("invalid observation or calculated intensity"));
+        }
+        let z = (o.intensity - calc) / o.sigma;
+        if !z.is_finite() {
+            return Err(invalid("weighted residual overflow"));
+        }
+        zeta.push(z);
+    }
+    residual_bias(&zeta)
+}
+
+/// Compute [`ResidualBias`] on null/systematically absent reflections where
+/// `I_true = 0`, using `ζ_i = I_obs,i / σ_i` (Henn et al. 2026, Eq. 7).
+///
+/// # Errors
+/// Returns an error if `observations` is empty, any intensity is nonfinite, or
+/// any `σ ≤ 0` or nonfinite.
+pub fn null_signal_bias(observations: &[Observation]) -> Result<ResidualBias> {
+    if observations.is_empty() {
+        return Err(invalid("observations must be nonempty"));
+    }
+    let mut zeta = Vec::with_capacity(observations.len());
+    for o in observations {
+        if !o.intensity.is_finite() || !o.sigma.is_finite() || o.sigma <= 0.0 {
+            return Err(invalid("invalid observation intensity or sigma"));
+        }
+        let z = o.intensity / o.sigma;
+        if !z.is_finite() {
+            return Err(invalid("weighted residual overflow"));
+        }
+        zeta.push(z);
+    }
+    residual_bias(&zeta)
 }
 
 /// Merging statistics overall, by resolution shell and by signal.
@@ -150,16 +290,31 @@ pub struct MergingStatistics {
     pub beyond_d_min: usize,
 }
 
-fn bin(limits: [f64; 2], groups: &[(&Merged, Vec<f64>)], possible: Option<usize>) -> MergingBin {
+fn bin(
+    limits: [f64; 2],
+    groups: &[(&Merged, Vec<(f64, f64)>)],
+    possible: Option<usize>,
+) -> MergingBin {
     let observations: usize = groups.iter().map(|g| g.1.len()).sum();
-    let (mut num, mut meas, mut den, mut multiples) = (0., 0., 0., 0);
+    let (mut num, mut meas, mut den, mut multiples, mut negative) = (0., 0., 0., 0, 0);
+    let mut min_i_over_sigma: Option<f64> = None;
     for (m, values) in groups {
+        for &(intensity, sigma) in values {
+            if intensity < 0.0 {
+                negative += 1;
+            }
+            let z = intensity / sigma;
+            min_i_over_sigma = Some(match min_i_over_sigma {
+                Some(prev) => prev.min(z),
+                None => z,
+            });
+        }
         if values.len() >= 2 {
             let n = values.len() as f64;
-            let deviation: f64 = values.iter().map(|v| (v - m.intensity).abs()).sum();
+            let deviation: f64 = values.iter().map(|&(v, _)| (v - m.intensity).abs()).sum();
             num += deviation;
             meas += (n / (n - 1.)).sqrt() * deviation;
-            den += values.iter().sum::<f64>();
+            den += values.iter().map(|&(v, _)| v).sum::<f64>();
             multiples += values.len();
         }
     }
@@ -176,6 +331,8 @@ fn bin(limits: [f64; 2], groups: &[(&Merged, Vec<f64>)], possible: Option<usize>
         multiples,
         mean_i_over_sigma: (unique > 0)
             .then(|| groups.iter().map(|g| g.0.mean_i_over_sigma).sum::<f64>() / unique as f64),
+        negative,
+        min_i_over_sigma,
     }
 }
 
@@ -278,14 +435,14 @@ pub fn merging_statistics(
         .fold(0., f64::max)
         .max(d_min);
     let merged = merge(&observations, operations);
-    let mut members: BTreeMap<[i64; 3], Vec<f64>> = BTreeMap::new();
+    let mut members: BTreeMap<[i64; 3], Vec<(f64, f64)>> = BTreeMap::new();
     for o in &observations {
         members
             .entry(equivalent_representative(o.hkl, operations))
             .or_default()
-            .push(o.intensity);
+            .push((o.intensity, o.sigma));
     }
-    let groups: Vec<(&Merged, Vec<f64>)> = merged
+    let groups: Vec<(&Merged, Vec<(f64, f64)>)> = merged
         .iter()
         .map(|m| (m, members.remove(&m.hkl).unwrap_or_default()))
         .collect();

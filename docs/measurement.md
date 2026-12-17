@@ -131,10 +131,15 @@ Pixel variance (`Noise::variance`):
   `local_background::extract` and the native workflow. It overestimates σ on
   near-empty photon-counting pixels.
 
-The background fit itself (clipping, residual RMS, `MODEL`) uses the floored
-pixel variance in both cases. Pull SD of (I − I_true)/σ for weak reflections
-(30–230 counts, 9 px box) with Poisson backgrounds, averaged over four noise
-seeds of about 90 reflections each (spread about ±0.1):
+With `PixelVariance::CountsOrBackground` and no explicit variance image,
+background estimation (clipping, residual RMS, `MODEL`, sums, and the background
+covariance passed into profile integration; profile sample weights keep
+observed pixel variance) uses the model-expected background variance floored at
+one count² so upper-tail Poisson counts are not asymmetrically clipped;
+`PixelVariance::FlooredAtOne` uses the observed-count floored variance. Pull SD of
+(I − I_true)/σ for weak reflections (30–230 counts, 9 px box) with Poisson
+backgrounds (baseline measurement before the clipping update, averaged over four
+noise seeds of about 90 reflections each, spread about ±0.1):
 
 | background (counts/pixel) | `FlooredAtOne` | `CountsOrBackground` |
 |---|---|---|
@@ -307,10 +312,20 @@ reciprocal volume (default 4, from the largest observed d, or with a lattice the
 largest possible d, to `d_min`) and in bins of the mean I/σ of each unique reflection (default
 edges 3, 10, 30): observations, unique reflections, redundancy,
 `R_int = Σ|I − ⟨I⟩| / Σ I` and `R_meas` (with √(n/(n−1))) over unique
-reflections observed at least twice, mean I/σ, and, when
+reflections observed at least twice, mean I/σ, the negative-intensity count
+(`negative`) and smallest `I/σ` (`min_i_over_sigma`) in each bin, and, when
 `MergingOptions::lattice` is given, completeness against the centring-allowed
 reflections to `d_min`. Systematic absences are not removed: no space group
 is assumed.
+
+`ResidualBias` (`residual_bias`, `intensity_residual_bias`, and
+`null_signal_bias`) computes the mean weighted residual `⟨ζ⟩`, its standard error
+`σ(⟨ζ⟩)` and significance `⟨ζ⟩ / σ(⟨ζ⟩)`, and the sign-imbalance fraction `η` and
+significance `Δ_# / σ_#` of Henn, Macchi, Kuļikovs & Rekis (*J. Appl. Cryst.*
+2026, **59**, 2060–2073). Because a small positive intensity offset lowers
+`R_int` and `R_meas`, evaluating `null_signal_bias` on systematically absent or
+empty positions—or `intensity_residual_bias` against `I_calc`—detects additive
+background or calibration bias that merging R-factors mask.
 
 ## Shared code with the native workflow
 

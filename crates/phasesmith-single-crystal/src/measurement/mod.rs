@@ -50,7 +50,8 @@ pub use integrate::{
     Monitor, NoMonitor, Noise, Partial, PixelVariance, Stage, measure,
 };
 pub use merging::{
-    Merged, MergingBin, MergingOptions, MergingStatistics, Observation, merge, merging_statistics,
+    Merged, MergingBin, MergingOptions, MergingStatistics, Observation, ResidualBias,
+    intensity_residual_bias, merge, merging_statistics, null_signal_bias, residual_bias,
 };
 pub use predict::{Crossing, PredictOptions, Reflection, crossings, predict};
 pub use profile::{ProfileIntensity, ProfileModel, ProfileOptions, ProfileStatus};

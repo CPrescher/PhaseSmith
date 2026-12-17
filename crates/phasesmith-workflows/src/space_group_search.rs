@@ -3,6 +3,7 @@
 #![allow(clippy::cast_precision_loss)]
 use crate::single_crystal::{Error, Result};
 use phasesmith_crystallography::{Rational, SpaceGroup, SymmetryOperation, UnitCell};
+use phasesmith_single_crystal::measurement::{ResidualBias, residual_bias};
 use phasesmith_single_crystal::solution::Observation;
 use std::collections::{BTreeMap, BTreeSet};
 /// Integer direct-space rotation.
@@ -71,6 +72,13 @@ pub struct Evidence {
     pub strong_violations: usize,
     /// Sum of clipped measured-family log BF against the common shell model.
     pub absence_log_evidence: f64,
+    /// Signed null-signal bias of measured forbidden Friedel families
+    /// (`I / σ`, Henn et al. 2026); `None` when `absent_families == 0` or no
+    /// finite `I / σ` values were present. A positive shift shared across all
+    /// candidates indicates dataset-wide background/calibration bias, whereas
+    /// shifts concentrated in a candidate reflect real signal violating its
+    /// extinction rules; compare across candidates to separate the two.
+    pub absence_bias: Option<ResidualBias>,
 }
 /// Complete prescreen; the chosen processing Laue set remains provisional.
 #[derive(Clone, Debug)]
@@ -260,18 +268,27 @@ pub fn assess(
             absent_families: 0,
             strong_violations: 0,
             absence_log_evidence: 0.,
+            absence_bias: None,
         };
+        let mut absent_zeta = Vec::new();
         for (i, r) in rows.iter().enumerate() {
             if !absence.absent(r.hkl)? {
                 continue;
             }
             e.absent_families += 1;
             e.strong_violations += usize::from(r.intensity > 5. * r.sigma);
+            let z = r.intensity / r.sigma;
+            if z.is_finite() {
+                absent_zeta.push(z);
+            }
             let raw = contributions[i];
             if raw.is_nan() {
                 return Err(Error("absence evidence overflow".into()));
             }
             e.absence_log_evidence += raw.clamp(options.evidence_clip[0], options.evidence_clip[1]);
+        }
+        if !absent_zeta.is_empty() {
+            e.absence_bias = Some(residual_bias(&absent_zeta).map_err(|err| Error(err.0))?);
         }
         evidence.push(e);
     }
