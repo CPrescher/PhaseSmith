@@ -104,7 +104,9 @@ pub(crate) enum SumVariance {
     /// `max(max(counts, 0)/gain + read², 1)`: the former rule, kept for
     /// [`extract`] and the native workflow.
     Floored,
-    /// `max(counts, 0)/gain + read²` per pixel (unbiased for Poisson counts);
+    /// `max(counts, 0)/gain + read²` per pixel for sums and covariance
+    /// (unbiased for Poisson counts), with model-expected background variance
+    /// floored at 1 count² for background clipping, residual RMS and `MODEL`;
     /// a peak or border sum's variance is at least that of its fitted
     /// background and at least one count², so σ stays positive.
     CountsOrBackground,
@@ -135,9 +137,11 @@ pub(crate) fn extract_full(
     )
 }
 
-/// [`extract_full`] with a choice of the variance of sums. Clipping, the
-/// residual RMS and all flags except [`BOUNDARY`] use the floored pixel
-/// variance in either case.
+/// [`extract_full`] with a choice of the variance of sums. When `sum` is
+/// [`SumVariance::CountsOrBackground`] and no explicit variance image is given,
+/// clipping and the residual RMS use the model-expected background variance
+/// floored at one count²; [`SumVariance::Floored`] uses the floored per-pixel
+/// variance everywhere.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -281,6 +285,13 @@ fn extract_boxes(
             floored
         }
     };
+    let clip_variance = |expected: f64, floored: f64| {
+        if counts {
+            (expected.max(0.0) / image.gain + read).max(1.0)
+        } else {
+            floored
+        }
+    };
     let mut out = Vec::with_capacity(boxes.len());
     let mut diagnostics = Vec::with_capacity(boxes.len());
     let mut covariances = Vec::with_capacity(boxes.len());
@@ -325,7 +336,10 @@ fn extract_boxes(
                     .iter()
                     .zip(&keep)
                     .filter(|(_, k)| **k)
-                    .map(|(s, _)| (s.value - dot(s.x, coeff)) / s.variance.sqrt())
+                    .map(|(s, _)| {
+                        let pred = dot(s.x, coeff);
+                        (s.value - pred) / clip_variance(pred, s.variance).sqrt()
+                    })
                     .collect();
                 let centre = median(residuals.clone());
                 let scale = (1.4826
@@ -333,12 +347,15 @@ fn extract_boxes(
                 .max(1.0);
                 let mut changed = false;
                 for (s, k) in samples.iter().zip(&mut keep) {
-                    if *k
-                        && ((s.value - dot(s.x, coeff)) / s.variance.sqrt() - centre).abs()
+                    if *k {
+                        let pred = dot(s.x, coeff);
+                        if ((s.value - pred) / clip_variance(pred, s.variance).sqrt() - centre)
+                            .abs()
                             > clip * scale
-                    {
-                        *k = false;
-                        changed = true;
+                        {
+                            *k = false;
+                            changed = true;
+                        }
                     }
                 }
                 if !changed {
@@ -370,7 +387,8 @@ fn extract_boxes(
                         cov[i][j] += var * v[i] * v[j];
                     }
                 }
-                residual += ((s.value - dot(s.x, coeff)) / s.variance.sqrt()).powi(2);
+                let pred = dot(s.x, coeff);
+                residual += ((s.value - pred) / clip_variance(pred, s.variance).sqrt()).powi(2);
             }
         }
         let rms = (residual / (n.saturating_sub(3).max(1)) as f64).sqrt();

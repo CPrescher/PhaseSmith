@@ -1205,15 +1205,28 @@ fn merging_statistics_on_synthetic_equivalents() {
         Observation::new([1, 2, 3], 110., 5., 2.),
         Observation::new([-1, 2, -3], 90., 5., 2.),
         Observation::new([2, 0, 0], 200., 5., 3.),
+        Observation::new([0, 2, 0], -6., 2., 1.5),
     ];
     let s = merging_statistics(&obs, &ops, &MergingOptions::default()).unwrap();
     assert!((s.overall.r_int.unwrap() - 0.1).abs() < 1e-15);
     assert!((s.overall.r_meas.unwrap() - 0.1 * 2f64.sqrt()).abs() < 1e-15);
-    assert_eq!(s.overall.unique, 2);
+    assert_eq!(s.overall.unique, 3);
     assert_eq!(s.overall.multiples, 2);
+    assert_eq!(s.overall.negative, 1);
+    assert!((s.overall.min_i_over_sigma.unwrap() - (-3.)).abs() < 1e-15);
     assert_eq!(s.signal.len(), 4);
+    assert_eq!(s.signal[0].unique, 1); // mean I/σ -3
+    assert_eq!(s.signal[0].negative, 1);
+    assert!((s.signal[0].min_i_over_sigma.unwrap() - (-3.)).abs() < 1e-15);
+    assert_eq!(s.signal[1].unique, 0);
+    assert_eq!(s.signal[1].negative, 0);
+    assert_eq!(s.signal[1].min_i_over_sigma, None);
     assert_eq!(s.signal[3].unique, 1); // mean I/σ 40
+    assert_eq!(s.signal[3].negative, 0);
+    assert!((s.signal[3].min_i_over_sigma.unwrap() - 40.).abs() < 1e-15);
     assert_eq!(s.signal[2].unique, 1); // 20
+    let shell_neg: usize = s.shells.iter().map(|b| b.negative).sum();
+    assert_eq!(shell_neg, 1);
     assert!(merging_statistics(&[], &ops, &MergingOptions::default()).is_err());
 }
 
@@ -1640,4 +1653,348 @@ fn measurement_boundary_validations_reject_nonfinite_and_oversized_inputs() {
         )
         .is_ok()
     );
+}
+
+#[test]
+fn residual_bias_matches_equations_and_rejects_invalid_inputs() {
+    // Exact arithmetic on a small slice including an exact zero (neither + nor -).
+    let z = [1.0, -1.0, 0.0, 3.0];
+    let b = residual_bias(&z).unwrap();
+    assert_eq!(b.count, 4);
+    assert_eq!(b.positive, 2);
+    assert_eq!(b.negative, 1);
+    assert!((b.mean_zeta - 0.75).abs() < 1e-15);
+    // Unbiased sample variance: ((0.25)^2 + (-1.75)^2 + (-0.75)^2 + (2.25)^2) / 3 = 8.75 / 3
+    let expected_se = (8.75 / 12.0_f64).sqrt();
+    assert!((b.mean_zeta_sigma.unwrap() - expected_se).abs() < 1e-15);
+    assert!((b.zeta_significance.unwrap() - 0.75 / expected_se).abs() < 1e-14);
+    assert!((b.eta - 0.25).abs() < 1e-15);
+    assert!((b.eta_significance - 0.5).abs() < 1e-15);
+
+    // N = 1 has no standard error or significance.
+    let single = residual_bias(&[2.5]).unwrap();
+    assert_eq!(single.count, 1);
+    assert_eq!(single.positive, 1);
+    assert_eq!(single.negative, 0);
+    assert_eq!(single.mean_zeta_sigma, None);
+    assert_eq!(single.zeta_significance, None);
+    assert!((single.eta - 1.0).abs() < 1e-15);
+    assert!((single.eta_significance - 1.0).abs() < 1e-15);
+
+    // Constant nonzero slice has zero variance and therefore None significance.
+    let constant = residual_bias(&[0.5, 0.5, 0.5]).unwrap();
+    assert_eq!(constant.mean_zeta_sigma, Some(0.0));
+    assert_eq!(constant.zeta_significance, None);
+
+    // Henn et al. (2026) Table 1 sign-imbalance numbers (N = 5937: 3778 +, 2159 -).
+    let mut table1 = vec![1.0; 3778];
+    table1.resize(5937, -1.0);
+    let t1 = residual_bias(&table1).unwrap();
+    assert!((t1.eta - 1619.0 / 5937.0).abs() < 1e-15);
+    assert!((t1.eta_significance - 1619.0 / 5937.0_f64.sqrt()).abs() < 1e-12);
+    assert!((t1.eta_significance - 21.01).abs() < 0.01);
+
+    // intensity_residual_bias and null_signal_bias.
+    let obs = [
+        Observation::new([1, 0, 0], 11.0, 2.0, 2.0),
+        Observation::new([0, 1, 0], 19.0, 2.0, 2.0),
+        Observation::new([0, 0, 1], -1.0, 2.0, 2.0),
+        Observation::new([1, 1, 0], 4.0, 2.0, 1.5),
+    ];
+    let calc = [10.0, 20.0, 0.0, 2.0];
+    let irb = intensity_residual_bias(&obs, &calc).unwrap();
+    assert!((irb.mean_zeta - 0.125).abs() < 1e-15);
+    assert_eq!(irb.positive, 2);
+    assert_eq!(irb.negative, 2);
+    assert!((irb.eta - 0.0).abs() < 1e-15);
+
+    let null_obs = [
+        Observation::new([1, 0, 0], 2.0, 2.0, 2.0),
+        Observation::new([0, 1, 0], -2.0, 2.0, 2.0),
+        Observation::new([0, 0, 1], 4.0, 2.0, 2.0),
+    ];
+    let nb = null_signal_bias(&null_obs).unwrap();
+    assert!((nb.mean_zeta - 2.0 / 3.0).abs() < 1e-15);
+    assert_eq!(nb.positive, 2);
+    assert_eq!(nb.negative, 1);
+
+    // Invalid inputs are rejected.
+    assert!(residual_bias(&[]).is_err());
+    assert!(residual_bias(&[f64::NAN]).is_err());
+    assert!(residual_bias(&[f64::INFINITY]).is_err());
+    assert!(intensity_residual_bias(&[], &[]).is_err());
+    assert!(intensity_residual_bias(&obs, &[1.0]).is_err());
+    assert!(intensity_residual_bias(&obs, &[1.0, 2.0, f64::NAN, 4.0]).is_err());
+    let bad_sigma = [Observation::new([1, 0, 0], 1.0, 0.0, 2.0)];
+    assert!(intensity_residual_bias(&bad_sigma, &[1.0]).is_err());
+    assert!(null_signal_bias(&[]).is_err());
+    assert!(null_signal_bias(&bad_sigma).is_err());
+}
+
+#[test]
+fn constant_positive_offset_lowers_r_int_while_bias_detects_it() {
+    let ops = LatticeSystem::Orthorhombic.holohedry();
+    let sigma = 2.0;
+    let mut obs = Vec::new();
+    let mut calc = Vec::new();
+    for i in 0..400 {
+        // Equivalent pair (h, k, l) and (-h, k, -l) with zero-mean Gaussian noise.
+        let hkl_a = [1 + (i % 10), 1 + ((i / 10) % 10), 1 + (i / 100)];
+        let hkl_b = [-hkl_a[0], hkl_a[1], -hkl_a[2]];
+        let i_true = 1.0 + (i % 7) as f64 * 0.5;
+        let d = 1.5;
+        let noise_a = sigma * gaussian(i as u64 * 2 + 101);
+        let noise_b = sigma * gaussian(i as u64 * 2 + 102);
+        obs.push(Observation::new(hkl_a, i_true + noise_a, sigma, d));
+        obs.push(Observation::new(hkl_b, i_true + noise_b, sigma, d));
+        calc.push(i_true);
+        calc.push(i_true);
+    }
+    let clean_stats = merging_statistics(&obs, &ops, &MergingOptions::default()).unwrap();
+    let clean_bias = intensity_residual_bias(&obs, &calc).unwrap();
+    assert!(clean_bias.zeta_significance.unwrap().abs() < 3.0);
+
+    // Small constant positive offset smaller than min(sigma): "rewarding error".
+    let delta = 0.8;
+    assert!(delta < sigma);
+    let biased: Vec<Observation> = obs
+        .iter()
+        .map(|o| Observation::new(o.hkl, o.intensity + delta, o.sigma, o.d))
+        .collect();
+    let biased_stats = merging_statistics(&biased, &ops, &MergingOptions::default()).unwrap();
+    let biased_bias = intensity_residual_bias(&biased, &calc).unwrap();
+
+    // Merging R-factors drop and negative count drops, masking the bias.
+    assert!(biased_stats.overall.r_int.unwrap() < clean_stats.overall.r_int.unwrap());
+    assert!(biased_stats.overall.r_meas.unwrap() < clean_stats.overall.r_meas.unwrap());
+    assert!(biased_stats.overall.negative < clean_stats.overall.negative);
+    assert!(
+        biased_stats.overall.min_i_over_sigma.unwrap()
+            > clean_stats.overall.min_i_over_sigma.unwrap()
+    );
+    // ResidualBias flags the systematic positive displacement clearly.
+    assert!(biased_bias.mean_zeta > 0.3);
+    assert!(biased_bias.zeta_significance.unwrap() > 5.0);
+    assert!(biased_bias.eta > 0.2);
+    assert!(biased_bias.eta_significance > 5.0);
+}
+
+#[test]
+fn poisson_zero_signal_background_is_unbiased_across_count_regimes() {
+    let g = geometry();
+    let s = scan();
+    let reflections = predict(
+        &[lattice(Bravais::OrthorhombicP)],
+        &g,
+        &s,
+        SHAPE,
+        &PredictOptions::new(1.1, 1.5),
+        None,
+    )
+    .unwrap();
+    assert!(reflections.len() > 100, "got {}", reflections.len());
+    for lambda in [0.02, 0.2, 1.0, 5.0, 20.0] {
+        let mut data = Synthetic::new(SHAPE, s.clone(), vec![]);
+        data.background = [lambda, 0., 0.];
+        data.poisson = true;
+        let options = MeasureOptions::default(); // PixelVariance::CountsOrBackground
+        let m = measure(
+            &|f| data.frame(f),
+            &g,
+            &s,
+            SHAPE,
+            &reflections,
+            &options,
+            &NoMonitor,
+        )
+        .unwrap();
+        let obs: Vec<Observation> = m
+            .reflections
+            .iter()
+            .filter(|r| r.usable())
+            .map(|r| {
+                let i = r.corrected_summation();
+                Observation::new(r.reflection.hkl, i.value, i.sigma, r.reflection.d)
+            })
+            .collect();
+        assert!(obs.len() > 80, "lambda={lambda} usable={}", obs.len());
+        let bias = null_signal_bias(&obs).unwrap();
+        assert!(
+            bias.mean_zeta.abs() < 0.25,
+            "lambda={lambda} mean_zeta={}",
+            bias.mean_zeta
+        );
+        assert!(
+            bias.zeta_significance.unwrap().abs() < 3.0,
+            "lambda={lambda} z={:?}",
+            bias.zeta_significance
+        );
+        assert!(bias.eta.abs() < 0.25, "lambda={lambda} eta={}", bias.eta);
+    }
+
+    // Also verify profile fitting on Poisson background at lambda = 5.0 with teachers
+    // and a subset of zero-intensity reflections stays unbiased on the null subset.
+    let mut spots = spots_for(&reflections, 0.25);
+    for (idx, spot) in spots.iter_mut().enumerate() {
+        if idx % 2 == 0 {
+            spot.intensity = 0.0;
+        }
+    }
+    let mut data = Synthetic::new(SHAPE, s.clone(), spots);
+    data.background = [5.0, 0.005, 0.005];
+    data.poisson = true;
+    let options = MeasureOptions {
+        profile: Some(ProfileOptions::default()),
+        ..MeasureOptions::default()
+    };
+    let m = measure(
+        &|f| data.frame(f),
+        &g,
+        &s,
+        SHAPE,
+        &reflections,
+        &options,
+        &NoMonitor,
+    )
+    .unwrap();
+    let null_profiled: Vec<Observation> = m
+        .reflections
+        .iter()
+        .enumerate()
+        .filter(|(idx, r)| idx % 2 == 0 && r.profile_usable())
+        .map(|(_, r)| {
+            let i = r.corrected_profile().unwrap();
+            Observation::new(r.reflection.hkl, i.value, i.sigma, r.reflection.d)
+        })
+        .collect();
+    assert!(null_profiled.len() >= 30, "got {}", null_profiled.len());
+    let pb = null_signal_bias(&null_profiled).unwrap();
+    assert!(
+        pb.zeta_significance.unwrap().abs() < 3.0,
+        "profile null z={:?} mean={}",
+        pb.zeta_significance,
+        pb.mean_zeta
+    );
+}
+
+#[test]
+fn local_background_clipping_eliminates_low_count_poisson_bias_and_keeps_legacy_modes() {
+    use crate::spots::{
+        Image,
+        local_background::{SumVariance, extract_full, extract_full_with},
+    };
+
+    // Deterministic Xorshift64 + Knuth Poisson sampler on pure constant Poisson rings
+    // (lambda in low-count regime 5..12 where observed-count clipping pulls negative).
+    let mut rng = 0x5EED_CAFE_BABE_1234_u64;
+    let mut next_u = || -> f64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut poisson = |lambda: f64| -> f64 {
+        let l = (-lambda).exp();
+        let mut k = 0usize;
+        let mut p = 1.0_f64;
+        loop {
+            k += 1;
+            p *= next_u().max(1e-15);
+            if p <= l {
+                return (k - 1) as f64;
+            }
+        }
+    };
+
+    let w = 256usize;
+    let h = 256usize;
+    let mask = vec![false; w * h];
+    let mut boxes = Vec::new();
+    for r in (20..220).step_by(22) {
+        for c in (20..220).step_by(22) {
+            boxes.push(Bounds {
+                x0: c,
+                y0: r,
+                x1: c + 9,
+                y1: r + 9,
+            });
+        }
+    }
+
+    for lambda in [5.0_f64, 12.0_f64] {
+        let values: Vec<f64> = (0..w * h).map(|_| poisson(lambda)).collect();
+        let image = Image {
+            values: &values,
+            height: h,
+            width: w,
+            mask: &mask,
+            variance: None,
+            gain: 1.0,
+            read_noise: 0.0,
+            saturation: None,
+        };
+
+        let (spots_cb, diag_cb, _) = extract_full_with(
+            &image,
+            &boxes,
+            2,
+            5,
+            20,
+            3.0,
+            SumVariance::CountsOrBackground,
+        )
+        .unwrap();
+        let (spots_fl, diag_fl, _) =
+            extract_full_with(&image, &boxes, 2, 5, 20, 3.0, SumVariance::Floored).unwrap();
+
+        let mean_bg_cb = diag_cb.iter().map(|d| d[0]).sum::<f64>() / (diag_cb.len() as f64);
+        let mean_bg_fl = diag_fl.iter().map(|d| d[0]).sum::<f64>() / (diag_fl.len() as f64);
+        let bias_cb = mean_bg_cb - lambda;
+        let bias_fl = mean_bg_fl - lambda;
+        assert!(
+            bias_cb.abs() < 0.06 && bias_cb.abs() < bias_fl.abs(),
+            "lambda={lambda}: CountsOrBackground bias ({bias_cb:.4}) should be near zero and strictly smaller than Floored bias ({bias_fl:.4})"
+        );
+        assert!(
+            bias_fl > 0.05,
+            "expected Floored lower-tail Poisson clipping to bias background positive at lambda={lambda}, got {bias_fl:.4}"
+        );
+
+        // Floored rule matches extract_full bit-for-bit.
+        let (spots_leg, diag_leg, _) = extract_full(&image, &boxes, 2, 5, 20, 3.0).unwrap();
+        assert_eq!(spots_fl.len(), spots_leg.len());
+        for (a, b) in spots_fl.iter().zip(&spots_leg) {
+            assert_eq!(a.values.map(f64::to_bits), b.values.map(f64::to_bits));
+            assert_eq!(a.flags, b.flags);
+        }
+        for (a, b) in diag_fl.iter().zip(&diag_leg) {
+            assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits));
+        }
+
+        // Explicit variance image always preserves legacy extract_full clipping/plane bit-for-bit.
+        let expl_var: Vec<f64> = values.iter().map(|&v| v.max(0.0).max(1.0)).collect();
+        let img_var = Image {
+            variance: Some(&expl_var),
+            ..image
+        };
+        let (spots_v_cb, diag_v_cb, _) = extract_full_with(
+            &img_var,
+            &boxes,
+            2,
+            5,
+            20,
+            3.0,
+            SumVariance::CountsOrBackground,
+        )
+        .unwrap();
+        let (spots_v_leg, diag_v_leg, _) = extract_full(&img_var, &boxes, 2, 5, 20, 3.0).unwrap();
+        assert_eq!(spots_cb.len(), spots_v_cb.len());
+        for (a, b) in spots_v_cb.iter().zip(&spots_v_leg) {
+            assert_eq!(a.values.map(f64::to_bits), b.values.map(f64::to_bits));
+            assert_eq!(a.flags, b.flags);
+        }
+        for (a, b) in diag_v_cb.iter().zip(&diag_v_leg) {
+            assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits));
+        }
+    }
 }

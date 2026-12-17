@@ -6,6 +6,20 @@ development versions.
 
 ## Unreleased
 
+- Add merging and space-group residual-bias diagnostics (Henn, Macchi, Kuļikovs &
+  Rekis, *J. Appl. Cryst.* 2026, **59**, 2060–2073) across
+  `phasesmith-single-crystal` and `phasesmith-workflows`:
+  - Added `ResidualBias`, `residual_bias`, `intensity_residual_bias`, and
+    `null_signal_bias`, plus `negative` and `min_i_over_sigma` fields on
+    `MergingBin` (`#[non_exhaustive]`) and `MergingOverall`.
+  - Added `absence_bias: Option<ResidualBias>` to `space_group_search::Evidence`
+    (note: adding a field to `Evidence` without `#[non_exhaustive]` is an API
+    change for exhaustive struct literals/destructuring).
+  - Updated `local_background` clipping, residual RMS, and `MODEL` flagging
+    under the default `PixelVariance::CountsOrBackground` to use model-expected
+    background variance instead of observed-count variance (eliminating asymmetric
+    Poisson upper-tail clipping bias), and routed profile-path frame extraction
+    (`profiles::extract_frame_with`) through `options.noise.variance.model()`.
 - Add neutral-atom Lobato--Van Dyck (2014) elastic electron scattering factors
   (`PreparedElectronScattering`, `BuiltInScatteringModel::ElectronElastic`),
   CODATA 2022 relativistic electron beam kinematics (`ElectronBeam`), Blackman

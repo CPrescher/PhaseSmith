@@ -132,10 +132,13 @@ impl PixelVariance {
     }
 }
 
-/// Detector noise model. The background fit (clipping, residual RMS and the
-/// [`super::MODEL`] flag) weighs pixels by `max(max(counts, 0) / gain +
-/// read_noise², 1)` whatever [`Noise::variance`] says; σ of the sums uses
-/// [`Noise::variance`]. Profile fitting uses the floored variance.
+/// Detector noise model. With [`PixelVariance::CountsOrBackground`] and no
+/// explicit variance image, background estimation (clipping, residual RMS,
+/// [`super::MODEL`], sums, and the background covariance passed into profile
+/// integration) uses the model-expected background variance floored at 1 count²,
+/// whereas [`PixelVariance::FlooredAtOne`] uses observed-count floored variance
+/// (`max(max(counts, 0) / gain + read_noise², 1)`). σ of the sums uses
+/// [`Noise::variance`]; profile-fit per-pixel weights retain `pixel_variance`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Noise {
@@ -624,13 +627,14 @@ pub fn measure(
         };
         let (spots, covariance, samples, valid) = if keep_samples {
             let frame_boxes: Vec<Bounds> = ids.iter().map(|&i| boxes[i].0).collect();
-            let (spots, _, covariance, samples, valid) = profiles::extract_frame(
+            let (spots, _, covariance, samples, valid) = profiles::extract_frame_with(
                 &image,
                 &frame_boxes,
                 bg.gap,
                 bg.margin,
                 bg.minimum,
                 bg.clip,
+                options.noise.variance.model(),
             )?;
             (spots, covariance, samples, valid)
         } else {

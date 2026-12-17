@@ -359,8 +359,41 @@ pub fn extract_frame(
     ),
     SpotError,
 > {
+    extract_frame_with(
+        image,
+        boxes,
+        gap,
+        margin,
+        minimum,
+        clip,
+        local_background::SumVariance::Floored,
+    )
+}
+
+/// Variant of [`extract_frame`] allowing an explicit [`local_background::SumVariance`]
+/// rule for background clipping, RMS, sums, and covariance (sample pixel
+/// variances retain `image.pixel_variance(i)`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn extract_frame_with(
+    image: &Image<'_>,
+    boxes: &[Bounds],
+    gap: usize,
+    margin: usize,
+    minimum: usize,
+    clip: f64,
+    sum: local_background::SumVariance,
+) -> Result<
+    (
+        Vec<Spot>,
+        Vec<[f64; 12]>,
+        Vec<[f64; 9]>,
+        Vec<[f64; 3]>,
+        Vec<bool>,
+    ),
+    SpotError,
+> {
     let (spots, diagnostics, covariance) =
-        local_background::extract_full(image, boxes, gap, margin, minimum, clip)?;
+        local_background::extract_full_with(image, boxes, gap, margin, minimum, clip, sum)?;
     let size: usize = boxes.iter().map(|b| (b.x1 - b.x0) * (b.y1 - b.y0)).sum();
     if size > 20_000_000 {
         return Err(invalid("profile frame sample budget exceeded"));
